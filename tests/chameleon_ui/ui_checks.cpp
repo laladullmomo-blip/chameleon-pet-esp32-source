@@ -7,16 +7,21 @@
 #include "chameleon_power.h"
 #include "chameleon_assets.h"
 #include "chameleon_mood_color.h"
+#include "chameleon_scene_background.h"
 #include "chameleon_state.h"
 #include "chameleon_games.h"
 #include "chameleon_alarm.h"
 #include "chameleon_audio.h"
 #include "chameleon_forest.h"
+#include "chameleon_world.h"
+#include "chameleon_world_store.h"
+#include "chameleon_world_art.h"
 #include "chameleon_touch_buffer.h"
 #include "nvs.h"
 #include "esp_timer.h"
 #include "esp_err.h"
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -25,6 +30,7 @@
 #include <cstddef>
 #include <cmath>
 #include <filesystem>
+#include <initializer_list>
 #include <map>
 #include <string>
 #include <vector>
@@ -33,7 +39,10 @@ static uint64_t clock_ms = 0;
 static std::map<std::string, std::vector<uint8_t>> blobs;
 static std::map<std::string,uint32_t> integer_values;
 static int nvs_writes = 0, pet_nvs_writes=0, brightness = -1;
-static bool fail_audio_write=false,fail_forest_write=false;
+static bool fail_audio_write=false,fail_forest_write=false,fail_world_write=false,fail_world_after_write=false,fail_world_commit=false;
+static unsigned world_handle_closes=0,world_set_attempts=0,forest_set_attempts=0;
+static bool fail_forest_after_write=false,fail_forest_commit=false;
+static std::string last_blob_key;
 static unsigned step_clock_on_read=0;
 static unsigned alarm_sound_cancellations=0;
 static uint32_t adapter_max_wait=15;
@@ -53,6 +62,7 @@ int64_t esp_timer_get_time() {
 uint32_t esp_random() { return 0xC0FFEEu; }
 
 esp_err_t nvs_open(const char *, int, nvs_handle_t *handle) { *handle = 1; return ESP_OK; }
+void nvs_close(nvs_handle_t){++world_handle_closes;}
 esp_err_t nvs_get_blob(nvs_handle_t, const char *key, void *data, size_t *size) {
     auto it = blobs.find(key);
     if (it == blobs.end()) return ESP_ERR_NVS_NOT_FOUND;
@@ -62,13 +72,20 @@ esp_err_t nvs_get_blob(nvs_handle_t, const char *key, void *data, size_t *size) 
 }
 esp_err_t nvs_set_blob(nvs_handle_t, const char *key, const void *data, size_t size) {
     if(fail_audio_write&&std::strcmp(key,"levels")==0)return ESP_FAIL;
-    if(fail_forest_write&&std::strcmp(key,"forest")==0)return ESP_FAIL;
+    if(std::strcmp(key,"forest")==0){++forest_set_attempts;if(fail_forest_write)return ESP_FAIL;}
+    if(std::strcmp(key,"life")==0){++world_set_attempts;if(fail_world_write)return ESP_FAIL;}
+    last_blob_key=key;
     const auto *bytes = static_cast<const uint8_t *>(data);
-    blobs[key] = std::vector<uint8_t>(bytes, bytes + size); ++nvs_writes;if(std::strcmp(key,"state")==0)++pet_nvs_writes;return ESP_OK;
+    blobs[key] = std::vector<uint8_t>(bytes, bytes + size); ++nvs_writes;if(std::strcmp(key,"state")==0)++pet_nvs_writes;
+    // The fixed ESP-IDF implementation writes in set_blob. Removal of the
+    // old value may then fail, even though the new record is recoverable.
+    if(fail_forest_after_write&&std::strcmp(key,"forest")==0)return static_cast<esp_err_t>(0x1108);
+    if(fail_world_after_write&&std::strcmp(key,"life")==0)return static_cast<esp_err_t>(0x1108);
+    return ESP_OK;
 }
 esp_err_t nvs_get_u32(nvs_handle_t,const char *key,uint32_t *value){auto it=integer_values.find(key);if(it==integer_values.end())return ESP_ERR_NVS_NOT_FOUND;*value=it->second;return ESP_OK;}
-esp_err_t nvs_set_u32(nvs_handle_t,const char *key,uint32_t value){integer_values[key]=value;++nvs_writes;return ESP_OK;}
-esp_err_t nvs_commit(nvs_handle_t) { return ESP_OK; }
+esp_err_t nvs_set_u32(nvs_handle_t,const char *key,uint32_t value){last_blob_key.clear();integer_values[key]=value;++nvs_writes;return ESP_OK;}
+esp_err_t nvs_commit(nvs_handle_t) { return ((fail_world_commit&&last_blob_key=="life")||(fail_forest_commit&&last_blob_key=="forest"))?ESP_FAIL:ESP_OK; }
 esp_err_t nvs_erase_key(nvs_handle_t, const char *) { assert(false && "pet recovery must never erase NVS"); return ESP_FAIL; }
 
 namespace ch_hw {
@@ -215,6 +232,15 @@ static ForestFixture saved_forest(){
     assert(blobs.at("forest").size()==64);ForestFixture record{};std::memcpy(&record,blobs.at("forest").data(),64);
     assert(record.magic==0x43484631&&record.version==1&&record.crc==crc32(&record,60)&&ch_forest::valid_state(record.state));return record;
 }
+static void seed_world(const ch_world::State &state){
+    assert(ch_world::valid_state(state));blobs.erase("life");
+    ch_world_store::Store store;ch_world::State output{};
+    assert(store.open(true,output)==ch_world_store::LoadStatus::Fresh&&store.save(state));
+}
+static ch_world::State saved_world(){
+    ch_world_store::Store store;ch_world::State output{};
+    assert(store.open(true,output)==ch_world_store::LoadStatus::Loaded&&ch_world::valid_state(output));return output;
+}
 static unsigned forest_materials(const ch_forest::State &s){unsigned total=0;for(auto v:s.materials)total+=v;return total;}
 static_assert(sizeof(AudioFixture)==16&&offsetof(AudioFixture,crc)==12);
 static AudioFixture saved_audio() {
@@ -249,6 +275,7 @@ static unsigned alarm_notes() {
 static std::vector<uint8_t> pixels(466 * 466 * 4);
 static std::filesystem::path diagnostic_output;
 static unsigned flush_calls = 0, partial_flush_calls = 0;
+static uint64_t flushed_pixels=0;
 static lv_area_t last_flush_area{};
 static void align_display_area(lv_event_t *event) {
     auto *area=static_cast<lv_area_t *>(lv_event_get_param(event));
@@ -262,7 +289,7 @@ static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *data) {
     const auto format = lv_display_get_color_format(display);
     const auto *buffer = lv_display_get_buf_active(display);
     const uint32_t stride = buffer->header.stride;
-    ++flush_calls;
+    ++flush_calls;flushed_pixels+=static_cast<uint64_t>(width)*lv_area_get_height(area);
     last_flush_area=*area;
     if(width != 466 || lv_area_get_height(area) != 466) ++partial_flush_calls;
     for (int y = area->y1; y <= area->y2; ++y) {
@@ -298,7 +325,11 @@ static lv_obj_t *find_text(lv_obj_t *root, const char *text, bool prefix=false) 
         if (auto *found = find_text(lv_obj_get_child(root, i), text,prefix)) return found;
     return nullptr;
 }
-static bool has(const char *text,bool prefix=false){return find_text(lv_screen_active(),text,prefix)!=nullptr;}
+static bool has(const char *text,bool prefix=false){
+    if(find_text(lv_screen_active(),text,prefix))return true;
+    if(!prefix&&(std::strcmp(text,"收露水")==0||std::strcmp(text,"晒太阳")==0)){const auto line=std::string(text)+"\n";return find_text(lv_screen_active(),line.c_str(),true)!=nullptr;}
+    return false;
+}
 static void click_without_advance(const char *text,bool prefix=false) {
     auto *label = find_text(lv_screen_active(), text,prefix);
     if(!label)std::fprintf(stderr,"Missing UI control: %s\n",text);
@@ -355,17 +386,24 @@ static lv_obj_t *assert_pet_layout(const char *context,bool widget=false) {
     const int x = lv_obj_get_x(pet), y = lv_obj_get_y(pet);
     const int scale_x = lv_image_get_scale_x(pet), scale_y = lv_image_get_scale_y(pet);
     const int stage=source_stage(asset_source(pet));assert(stage>=0);
-    const int size=widget?ch_stages[stage].widget_size:ch_stages[stage].pet_size;
+    const bool roaming_home=!widget&&has("主菜单")&&!has("天气")&&saved().state.auto_life;
+    const int size=roaming_home?static_cast<int>(std::lround(ch_stages[stage].pet_size*.8)):widget?ch_stages[stage].widget_size:ch_stages[stage].pet_size;
     const int expected_x=(466-size+2)/4*2,expected_scale=size*2;
-    if(!lv_obj_is_visible(pet) || x != expected_x || y <= 0 || scale_x != expected_scale || scale_y != expected_scale)
+    // Only the autonomous home has a roaming lane. All original manual and
+    // widget fixtures still require their exact centered position and size.
+    const bool position_ok=roaming_home?(x>=82&&x+size<=384&&x%2==0):x==expected_x;
+    if(!lv_obj_is_visible(pet) || !position_ok || y <= 0 || scale_x != expected_scale || scale_y != expected_scale)
         std::fprintf(stderr,"Pet layout before first refresh (%s): x=%d y=%d scale=%d/%d visible=%d\n",
                      context,x,y,scale_x,scale_y,lv_obj_is_visible(pet));
-    assert(lv_obj_is_visible(pet) && x == expected_x && y > 0 && scale_x == expected_scale && scale_y == expected_scale &&
+    assert(lv_obj_is_visible(pet) && position_ok && y > 0 && scale_x == expected_scale && scale_y == expected_scale &&
            "the pet must be positioned and scaled before any refresh, never at native size in the corner");
     return pet;
 }
 static lv_obj_t *control(const char *text) {
-    auto *label=find_text(lv_screen_active(),text);assert(label);
+    auto *label=find_text(lv_screen_active(),text);
+    if(!label){const auto first_line=std::string(text)+"\n";label=find_text(lv_screen_active(),first_line.c_str(),true);}
+    if(!label)std::fprintf(stderr,"Missing button label: %s\n",text);
+    assert(label);
     auto *button=lv_obj_get_parent(label);assert(lv_obj_check_type(button,&lv_button_class));return button;
 }
 static lv_point_t pointer_point{};
@@ -456,6 +494,64 @@ static lv_point_t object_center(lv_obj_t *object) {
     lv_refr_now(nullptr);lv_area_t area;lv_obj_get_coords(object,&area);return {(area.x1+area.x2)/2,(area.y1+area.y2)/2};
 }
 static void pointer_object(lv_obj_t *object) {const auto p=object_center(object);pointer_tap(p.x,p.y);}
+// Compare actual rendered pixels while the clock is frozen. A transparent
+// container can have any number of children, so child counts or bg_opa alone
+// cannot detect an opaque plate accidentally drawn behind a pixel sprite.
+static void assert_empty_pixels_show_backdrop(lv_obj_t *object,std::initializer_list<lv_point_t> samples,const char *context) {
+    assert(object&&lv_obj_is_visible(object));lv_refr_now(nullptr);
+    lv_area_t area;lv_obj_get_coords(object,&area);const auto visible=pixels;
+    lv_obj_add_flag(object,LV_OBJ_FLAG_HIDDEN);lv_refr_now(nullptr);
+    bool clear=true;
+    for(const auto &point:samples){
+        const int x=area.x1+point.x,y=area.y1+point.y;
+        assert(x>=0&&x<466&&y>=0&&y<466);
+        const size_t offset=static_cast<size_t>(y*466+x)*4;
+        if(std::memcmp(&visible[offset],&pixels[offset],4)){
+            std::fprintf(stderr,"Opaque sprite backdrop (%s): local %d,%d, screen %d,%d; visible RGB %u,%u,%u, backdrop RGB %u,%u,%u\n",context,point.x,point.y,x,y,visible[offset+2],visible[offset+1],visible[offset],pixels[offset+2],pixels[offset+1],pixels[offset]);
+            clear=false;
+        }
+    }
+    bool ink=false;
+    for(int y=std::max(0,area.y1);y<=std::min(465,area.y2);++y)for(int x=std::max(0,area.x1);x<=std::min(465,area.x2);++x){
+        const size_t offset=static_cast<size_t>(y*466+x)*4;
+        if(std::memcmp(&visible[offset],&pixels[offset],4))ink=true;
+    }
+    lv_obj_remove_flag(object,LV_OBJ_FLAG_HIDDEN);lv_refr_now(nullptr);
+    assert(clear&&"empty sprite pixels must show the unchanged scene, without a pale rectangular backing");
+    assert(ink&&"the transparent object must still draw actual visible sprite pixels");
+    assert(pixels==visible&&"hiding and restoring a sprite at a fixed time must preserve the complete frame");
+}
+static void assert_insect_transparent(lv_obj_t *object,const char *context) {
+    assert(lv_obj_get_width(object)==23&&lv_obj_get_height(object)==17);
+    // These points are inside the former rounded cream plate but outside all
+    // four insect silhouettes, including the fly's wings and worm's segments.
+    assert_empty_pixels_show_backdrop(object,{{1,2},{21,2},{1,15},{21,15}},context);
+}
+static lv_obj_t *world_insect() {
+    auto *world=lv_obj_get_child(lv_screen_active(),0);lv_obj_t *result=nullptr;
+    for(uint32_t i=0;i<lv_obj_get_child_count(world);++i){auto *child=lv_obj_get_child(world,i);
+        if(lv_obj_is_visible(child)&&lv_obj_get_width(child)==23&&lv_obj_get_height(child)==17){assert(!result);result=child;}
+    }
+    assert(result);return result;
+}
+static int drawn_game_species(lv_obj_t *object) {
+    for(uint32_t i=0;i<lv_obj_get_child_count(object);++i){
+        const auto color=lv_obj_get_style_bg_color(lv_obj_get_child(object,i),LV_PART_MAIN);
+        if(lv_color_eq(color,lv_color_hex(0xcb4c20)))return static_cast<int>(ch::Item::Cockroach);
+        if(lv_color_eq(color,lv_color_hex(0x172b3b)))return static_cast<int>(ch::Item::Fly);
+        if(lv_color_eq(color,lv_color_hex(0xffaa18)))return static_cast<int>(ch::Item::Cricket);
+        if(lv_color_eq(color,lv_color_hex(0xffdf28)))return static_cast<int>(ch::Item::Mealworm);
+    }
+    assert(false&&"the game clue must contain recognizable colored insect pixels");return -1;
+}
+static void assert_alpha_canvas(const lv_image_dsc_t *image) {
+    assert(image&&image->header.cf==LV_COLOR_FORMAT_RGB565A8);
+    const unsigned width=image->header.w,height=image->header.h,stride=image->header.stride/2;
+    assert(width&&height&&image->data_size>=static_cast<size_t>(image->header.stride)*height+stride*height);
+    const auto *alpha=image->data+static_cast<size_t>(image->header.stride)*height;bool opaque=false;
+    for(unsigned y=0;y<height;++y)for(unsigned x=0;x<width;++x){const auto value=alpha[y*stride+x];assert(value==0||value==255);opaque|=value!=0;}
+    assert(opaque&&alpha[0]==0&&alpha[width-1]==0&&alpha[(height-1)*stride]==0&&alpha[(height-1)*stride+width-1]==0);
+}
 static lv_point_t hunt_point() {return object_center(unique_sized(60,48));}
 static void hunt_hit() {const auto p=hunt_point();pointer_tap(p.x,p.y);}
 static bool visible_insect_child(lv_obj_t *card) {
@@ -513,6 +609,7 @@ static void assert_controls_separate(const std::vector<lv_obj_t *> &controls) {
     lv_refr_now(nullptr);
     for(unsigned i=0;i<controls.size();++i)for(unsigned j=i+1;j<controls.size();++j){
         lv_area_t a,b;lv_obj_get_coords(controls[i],&a);lv_obj_get_coords(controls[j],&b);
+        if(!(a.x2<b.x1||b.x2<a.x1||a.y2<b.y1||b.y2<a.y1))std::fprintf(stderr,"Overlap: %s (%d,%d..%d,%d) / %s (%d,%d..%d,%d)\n",lv_obj_check_type(controls[i],&lv_label_class)?lv_label_get_text(controls[i]):"button",a.x1,a.y1,a.x2,a.y2,lv_obj_check_type(controls[j],&lv_label_class)?lv_label_get_text(controls[j]):"button",b.x1,b.y1,b.x2,b.y2);
         assert((a.x2<b.x1||b.x2<a.x1||a.y2<b.y1||b.y2<a.y1)&&"game selection, its hint and home must never cover one another");
     }
 }
@@ -526,7 +623,7 @@ static lv_obj_t *lobby_hint() {
 }
 static void assert_pet_uncovered(lv_obj_t *pet,const std::vector<lv_obj_t *> &controls) {
     lv_refr_now(nullptr);
-    const auto *image=static_cast<const lv_image_dsc_t *>(asset_source(pet));
+    const auto *image=static_cast<const lv_image_dsc_t *>(lv_image_get_src(pet));
     assert(image->header.cf==LV_COLOR_FORMAT_RGB565A8);
     const auto *alpha=image->data+image->header.stride*image->header.h;
     const float scale=lv_image_get_scale_x(pet)/256.f;
@@ -539,9 +636,9 @@ static void assert_pet_uncovered(lv_obj_t *pet,const std::vector<lv_obj_t *> &co
             const float px=position.x1+(x+.5f)*scale,py=position.y1+(y+.5f)*scale;
             if(px>=area.x1&&px<=area.x2&&py>=area.y1&&py<=area.y2){
                 std::fprintf(stderr,"Pet pixel %.1f,%.1f covered by UI %d,%d..%d,%d\n",px,py,area.x1,area.y1,area.x2,area.y2);
-                const int stage=source_stage(image);
+                const int stage=source_stage(asset_source(pet));
                 for(int pose=0;pose<CH_ANIM_COUNT;++pose)for(int frame=0;frame<ch_stages[stage].animations[pose].count;++frame)
-                    if(image==ch_stages[stage].animations[pose].frames[frame])std::fprintf(stderr,"Covered stage=%d pose=%d frame=%d clock=%llu\n",stage,pose,frame,static_cast<unsigned long long>(clock_ms));
+                    if(asset_source(pet)==ch_stages[stage].animations[pose].frames[frame])std::fprintf(stderr,"Covered stage=%d pose=%d frame=%d clock=%llu\n",stage,pose,frame,static_cast<unsigned long long>(clock_ms));
                 assert(false&&"controls must clear actual opaque pet pixels, not just the image rectangle");
             }
         }
@@ -699,6 +796,7 @@ static void assert_droppings(unsigned count) {
         const int expected_foot=scene==static_cast<int>(ch::Scene::Night)?night_feet[index]:day_feet[index];
         assert(lv_obj_get_x(image)==expected_x&&lv_obj_get_y(image)==(branch?expected_foot-foot:316));
         assert(lv_obj_get_y(image)+ch_poop->header.h*lv_image_get_scale_y(image)/256<350&&"physical droppings must clear the care prompt");
+        assert_empty_pixels_show_backdrop(image,{{0,0},{31,0},{0,31},{31,31}},"dropping image alpha corners");
         lv_area_t position;lv_obj_get_coords(image,&position);
         assert_inside_circle({position.x1+3,position.y1+7,position.x1+27,position.y1+27});
         if(branch){
@@ -817,6 +915,7 @@ static void assert_snapshot_has_heart(int stage) {
     }
     lv_draw_buf_destroy(snapshot);
     assert(pink_pixels>=100&&"a host snapshot must contain actual pink heart pixels, not only an invisible object");
+    assert_empty_pixels_show_backdrop(heart,{{0,0},{17,0},{0,15},{17,15}},"pink heart transparent corners");
 }
 static void check_pet_sequence(int stage) {
     bool seen[6]{};
@@ -827,7 +926,7 @@ static void check_pet_sequence(int stage) {
         auto *pet = assert_pet_layout("continuous pet frames");
         const void *source = asset_source(pet);
         assert(source_stage(source)==stage&&"every frame must remain in the actual grown form");
-        if(frame_object(CH_PET)==pet){auto *subtitle=find_any_prefix(lv_screen_active(),"未校时 ·");assert(subtitle&&lv_obj_has_flag(subtitle,LV_OBJ_FLAG_HIDDEN)==(stage!=CH_STAGE_BABY));}
+        if(frame_object(CH_PET)==pet){auto *subtitle=find_any_prefix(lv_screen_active(),"未校时");assert(subtitle&&lv_obj_has_flag(subtitle,LV_OBJ_FLAG_HIDDEN)==(stage!=CH_STAGE_BABY));}
         for(int i = 0; i < 6; ++i) if(source == animation.frames[i]) seen[i] = true;
         assert_incremental_matches_full("continuous pet frames");
     }
@@ -887,7 +986,7 @@ static void assert_world_first_frame(ch::Scene scene,int opacity,uint32_t tint,b
     auto *world=lv_obj_get_child(lv_screen_active(),0);
     assert(world&&lv_obj_is_visible(world));
     auto *background=lv_obj_get_child(world,0),*shade=lv_obj_get_child(world,1);
-    assert(lv_image_get_src(background)==ch_backgrounds[static_cast<int>(scene)]&&"a selected scene must appear on the very first page frame");
+    assert(lv_image_get_src(background)==ch_scene_background(static_cast<unsigned>(scene))&&"a selected scene must appear on the very first page frame");
     if(lv_obj_get_style_bg_opa(shade,LV_PART_MAIN)!=opacity)std::fprintf(stderr,"Lighting mismatch scene=%d hour=%d weather=%d expected=%d actual=%d\n",static_cast<int>(scene),ch_hw::status.hour,ch_hw::status.weather_code,opacity,lv_obj_get_style_bg_opa(shade,LV_PART_MAIN));
     assert(lv_obj_get_style_bg_opa(shade,LV_PART_MAIN)==opacity&&"first frame must already include day/night and weather lighting");
     assert(lv_color_eq(lv_obj_get_style_bg_color(shade,LV_PART_MAIN),lv_color_hex(tint)));
@@ -916,7 +1015,7 @@ static void assert_capture_mouth(int stage) {
     lv_obj_t *line=nullptr;auto *world=lv_obj_get_parent(pet);
     for(uint32_t i=0;i<lv_obj_get_child_count(world);++i){auto *child=lv_obj_get_child(world,i);if(lv_obj_check_type(child,&lv_line_class)&&lv_obj_is_visible(child))line=child;}
     assert(line&&lv_line_get_point_count(line)==2);
-    const auto *points=lv_line_get_points(line);const int size=ch_stages[stage].pet_size;
+    const auto *points=lv_line_get_points(line);const int size=lv_image_get_scale_x(pet)/2;
     if(std::abs(points[0].y-(lv_obj_get_y(pet)+size*animation.mouth_y[frame]))>=.51)
         std::fprintf(stderr,"Capture anchor: stage%d frame%d pet=%d,%d size=%d expected=%.3f,%.3f actual=%d,%d clock=%llu\n",stage,frame,lv_obj_get_x(pet),lv_obj_get_y(pet),size,lv_obj_get_x(pet)+size*animation.mouth_x[frame],lv_obj_get_y(pet)+size*animation.mouth_y[frame],points[0].x,points[0].y,static_cast<unsigned long long>(clock_ms));
     // LVGL stores line vertices on whole display pixels; allow the expected
@@ -1005,19 +1104,587 @@ static void check_stage_sleep(int stage) {
     const int x=lv_obj_get_x(pet),y=lv_obj_get_y(pet),scale=lv_image_get_scale_x(pet);
     for(int i=0;i<8;++i){advance(500);pet=assert_pet_layout("grown sleep breathing");assert(source_stage(asset_source(pet))==stage&&frame_object(CH_SLEEP)==pet);assert(lv_obj_get_x(pet)==x&&lv_obj_get_y(pet)==y&&lv_image_get_scale_x(pet)==scale);assert_incremental_matches_full("grown sleep breathing");}
     int marks=0;auto *world=lv_obj_get_parent(pet);
-    for(uint32_t i=0;i<lv_obj_get_child_count(world);++i){auto *child=lv_obj_get_child(world,i);if(lv_obj_get_width(child)==21&&lv_obj_get_height(child)==21&&lv_obj_is_visible(child))++marks;}
+    for(uint32_t i=0;i<lv_obj_get_child_count(world);++i){auto *child=lv_obj_get_child(world,i);if(lv_obj_get_width(child)==21&&lv_obj_get_height(child)==21&&lv_obj_is_visible(child)){++marks;assert_empty_pixels_show_backdrop(child,{{20,0},{20,20},{0,20}},"sleep Z transparent gaps");}}
     assert(marks==4&&saved().state.sleeping);
+}
+
+
+// Inspect the displayed alpha instead of assuming that a source frame's
+// right-facing silhouette is also the one being painted after a turn.
+static bool displayed_mirrored(lv_obj_t *pet) {
+    const auto *source=static_cast<const lv_image_dsc_t *>(asset_source(pet));
+    const auto *drawn=static_cast<const lv_image_dsc_t *>(lv_image_get_src(pet));
+    assert(source_stage(source)>=0&&source->header.cf==LV_COLOR_FORMAT_RGB565A8&&drawn->header.cf==source->header.cf);
+    if(drawn==source)return false;
+    const auto *a=source->data+source->header.stride*source->header.h;
+    const auto *b=drawn->data+drawn->header.stride*drawn->header.h;
+    bool direct=true,mirror=true;
+    for(unsigned y=0;y<source->header.h;++y)for(unsigned x=0;x<source->header.w;++x){
+        direct&=a[y*(source->header.stride/2)+x]==b[y*(drawn->header.stride/2)+x];
+        mirror&=a[y*(source->header.stride/2)+source->header.w-1-x]==b[y*(drawn->header.stride/2)+x];
+    }
+    assert((direct||mirror)&&"a turn must preserve every original opaque and transparent pixel");
+    assert(!(direct&&mirror)&&"the actual chameleon poses have an asymmetric head and tail");
+    return mirror;
+}
+static lv_obj_t *assert_roaming_home(int stage,ch::Scene scene) {
+    auto *pet=assert_pet_layout("autonomous home roaming lane");
+    assert(source_stage(asset_source(pet))==stage);
+    const int size=static_cast<int>(std::lround(ch_stages[stage].pet_size*.8));
+    const int x=lv_obj_get_x(pet),y=lv_obj_get_y(pet);
+    assert(lv_image_get_scale_x(pet)==size*2&&lv_image_get_scale_y(pet)==size*2);
+    const auto *source=asset_source(pet);bool found=false;
+    for(int pose=0;pose<CH_ANIM_COUNT;++pose){const auto &a=ch_stages[stage].animations[pose];
+        for(int f=0;f<a.count;++f)if(source==a.frames[f]){
+            const int foot=pose==CH_SLEEP?0:f;
+            assert(y==static_cast<int>(std::round(ch::scene_baseline(scene)-size*a.foot_y[foot])));
+            found=true;
+        }
+    }
+    assert(found);assert_inside_circle({x,y,x+size-1,y+size-1});
+    std::vector<lv_obj_t *> controls;
+    for(const char *name:{"喂食",has("叫醒")?"叫醒":"睡觉","玩耍","卫生","主菜单"})controls.push_back(control(name));
+    assert_pet_uncovered(pet,controls);
+    return pet;
+}
+static int wait_walking_away(int stage,ch::Scene scene) {
+    const int size=static_cast<int>(std::lround(ch_stages[stage].pet_size*.8)),center=(466-size+2)/4*2;
+    const auto deadline=clock_ms+180000;
+    while(clock_ms<deadline){advance(100);auto *pet=assert_roaming_home(stage,scene);
+        if(frame_object(CH_WALK)==pet&&std::abs(lv_obj_get_x(pet)-center)>=12)return lv_obj_get_x(pet);
+    }
+    assert(false&&"autonomous life must visibly leave its center within a bounded time");return 0;
+}
+static const char *expanded_scene_names[]={"蘑菇森林","林间草地","夜间森林","蓝天蘑菇草地","月夜蘑菇草地","林间花地","月光花地","苔藓蘑菇林","萤火苔藓林","高处树冠","星光树冠"};
+static void assert_scene_selector(int page) {
+    assert(ch::kSceneCount==11&&has(page?"2 / 2":"1 / 2"));
+    std::vector<lv_obj_t *> cards;collect_sized(lv_screen_active(),122,72,false,cards);
+    assert(cards.size()==(page?5:6));
+    std::vector<lv_obj_t *> controls=cards;
+    for(const char *text:{"上一页","下一页","首页"})controls.push_back(control(text));
+    for(auto *object:controls){lv_area_t area;lv_obj_get_coords(object,&area);assert_inside_circle(area);}
+    assert_controls_separate(controls);
+    for(auto *card:cards){assert(lv_obj_get_child_count(card)==1);auto *text=lv_obj_get_child(card,0);
+        assert(lv_obj_is_visible(text)&&lv_obj_get_height(text)<=44&&"scene names must fit at most two readable lines");}
+    assert(lv_obj_has_state(control("上一页"),LV_STATE_DISABLED)==!page);
+    assert(lv_obj_has_state(control("下一页"),LV_STATE_DISABLED)==bool(page));
+    assert_incremental_matches_full("paged scene buttons remain clear and stable");
+}
+static void pointer_scene(int scene) {
+    assert(scene>=0&&scene<ch::kSceneCount);pointer_button("主菜单");pointer_button("场景");assert_scene_selector(0);
+    if(scene>=6){pointer_button("下一页");assert_scene_selector(1);}
+    auto *text=find_text(lv_screen_active(),expanded_scene_names[scene],true);assert(text);
+    pointer_object(lv_obj_get_parent(text));assert_simple_home();
+    assert(saved().state.scene==static_cast<ch::Scene>(scene)&&saved().state.scene_locked&&!saved().state.auto_world);
+}
+static void world_hub(){
+    pointer_button("主菜单");pointer_button("场景");pointer_button("森林生活");
+    for(const char *name:{"森林地图","伪装捉迷藏","卷尾苗圃","小性格","森林邻居","成年花纹"})assert(has(name));
+    assert_forest_layout();
+}
+static void world_page(const char *name){world_hub();pointer_button(name);assert_forest_layout();}
+static void world_return_home(){pointer_button("首页");assert_simple_home();}
+static void world_pointer_prefix(const char *prefix){
+    auto *text=find_text(lv_screen_active(),prefix,true);
+    if(!text)std::fprintf(stderr,"Missing world UI prefix: %s\n",prefix);
+    assert(text);pointer_object(lv_obj_get_parent(text));
+}
+static lv_obj_t *world_sprite(ch_world_art::Sprite sprite){
+    const auto *source=ch_world_art::sprite(sprite);assert(source);auto *object=find_source(lv_screen_active(),source);
+    return object&&lv_obj_is_visible(object)?object:nullptr;
+}
+static lv_point_t pet_opaque_touch(lv_obj_t *pet){
+    lv_refr_now(nullptr);const auto *image=static_cast<const lv_image_dsc_t *>(lv_image_get_src(pet));
+    const auto *alpha=image->data+image->header.stride*image->header.h;
+    const float scale=lv_image_get_scale_x(pet)/256.f;lv_area_t area;lv_obj_get_coords(pet,&area);
+    for(unsigned y=image->header.h/2;y<image->header.h*4/5;++y)for(unsigned x=image->header.w/3;x<image->header.w*2/3;++x){
+        if(!alpha[y*(image->header.stride/2)+x])continue;
+        const int px=static_cast<int>(std::lround(area.x1+(x+.5f)*scale)),py=static_cast<int>(std::lround(area.y1+(y+.5f)*scale));
+        if(py>=140&&py<=310&&(px-233)*(px-233)+(py-233)*(py-233)<233*233)return {px,py};
+    }
+    assert(false&&"petting must hit a visible opaque body pixel inside the following touch region");return {};
+}
+static size_t world_body_changes(lv_obj_t *pet){
+    const auto *source=static_cast<const lv_image_dsc_t *>(asset_source(pet));
+    const auto *drawn=static_cast<const lv_image_dsc_t *>(lv_image_get_src(pet));
+    assert(source_stage(source)>=0&&drawn->header.w==source->header.w&&drawn->header.h==source->header.h);
+    const size_t rgb=source->header.stride*source->header.h;size_t changed=0;
+    for(unsigned y=0;y<source->header.h;++y)for(unsigned x=0;x<source->header.w;++x){
+        const size_t a=y*(source->header.stride/2)+x;assert(source->data[rgb+a]==drawn->data[rgb+a]);
+        if(source->data[rgb+a]&&std::memcmp(source->data+y*source->header.stride+x*2,drawn->data+y*drawn->header.stride+x*2,2))++changed;
+    }
+    return changed;
+}
+static void world_wait_label(const char *prefix,unsigned timeout=20000){
+    const auto until=clock_ms+timeout;
+    while(!has(prefix,true)&&clock_ms<until)advance(40);
+    if(!has(prefix,true))std::fprintf(stderr,"Timed out waiting for world label: %s\n",prefix);
+    assert(has(prefix,true));
+}
+static int world_opaque_foot(lv_obj_t *object){
+    const auto *source=static_cast<const lv_image_dsc_t *>(lv_image_get_src(object));
+    const auto *alpha=source->data+source->header.stride*source->header.h;
+    for(int y=source->header.h-1;y>=0;--y)for(unsigned x=0;x<source->header.w;++x)if(alpha[y*(source->header.stride/2)+x])
+        return lv_obj_get_y(object)+static_cast<int>(std::lround((y+1)*lv_image_get_scale_y(object)/256.f));
+    assert(false);return 0;
+}
+static void world_stalled_tick(unsigned elapsed){clock_ms+=elapsed;lv_tick_inc(elapsed);lv_timer_handler();lv_refr_now(nullptr);}
+static void check_world_ui(const std::string &mode,const Save &initial,const std::filesystem::path &output){
+    const auto rebuild=[&](ch_world::State state,Save pet){
+        state.visited_mask|=static_cast<uint16_t>(1u<<static_cast<unsigned>(pet.state.scene));
+        seed_world(state);seed(pet);start_ui();advance(240);
+    };
+    const auto fresh=[&]{ch_world::Model m;m.initialize(initial.state.meals,initial.state.strokes,0);m.visit(initial.state.scene);m.state.ambient_wait_ms=120000;return m.state;};
+    const auto await_sprite=[&](ch_world_art::Sprite sprite,unsigned timeout=18000){
+        const auto until=clock_ms+timeout;while(!world_sprite(sprite)&&clock_ms<until)advance(40);
+        assert(world_sprite(sprite)&&"an eligible world event must draw its actual pixel sprite");return world_sprite(sprite);
+    };
+    if(mode=="world-explore"){
+        const auto old_pet=saved();const auto network=blobs.at("network-fixture"),alarm_blob=blobs.at("alarm");
+        world_hub();save_ppm(output,"world-hub.ppm");pointer_button("森林地图");assert_forest_layout();
+        std::vector<lv_obj_t *> cards;collect_sized(lv_screen_active(),122,62,false,cards);assert(cards.size()==6);
+        for(auto *card:cards){assert(lv_obj_get_child_count(card)==1);assert(lv_obj_get_height(lv_obj_get_child(card,0))<=44);}
+        save_ppm(output,"world-map-new.ppm");
+        const ch::Scene route[]={ch::Scene::Clearing,ch::Scene::Meadow,ch::Scene::FlowerMeadow,ch::Scene::Mosswood,ch::Scene::Canopy};
+        ch::Scene previous=ch::Scene::Forest;
+        for(const auto destination:route){
+            if(previous!=ch::Scene::Forest)world_page("森林地图");
+            const auto before=saved_world();world_pointer_prefix(ch_world::biome_name(ch_world::biome(destination)));
+            assert_simple_home();assert(frame_object(CH_WALK)&&"route travel must actually animate approved walking frames");
+            auto *pet=assert_pet_layout("travel departure");const int departed_x=lv_obj_get_x(pet);advance(500);
+            assert(saved().state.scene==previous);assert(lv_obj_get_x(assert_pet_layout("travel before midpoint"))>departed_x);
+            advance(900);assert(saved().state.scene==destination&&"travel must change habitats at its middle, not on its initial click");
+            assert_world_first_frame(destination,0,0x294f68,true);save_ppm(output,("world-travel-"+std::to_string(static_cast<int>(destination))+".ppm").c_str());
+            advance(1500);pet=assert_roaming_home(CH_STAGE_BABY,destination);const int size=static_cast<int>(std::lround(ch_stages[0].pet_size*.8));
+            assert(lv_obj_get_x(pet)==(466-size+2)/4*2&&"completed travel must settle at the new habitat's center");
+            const auto after=saved_world();assert(after.visited_mask&(1u<<static_cast<unsigned>(destination)));
+            assert(after.seeds==before.seeds+1&&"a first visit gives one seed once");
+            assert_incremental_matches_full("travel restores scene shade and actor without a stale frame");previous=destination;
+        }
+        assert((saved_world().skin_unlocked&(1u<<static_cast<unsigned>(ch_world::Skin::Moss)))!=0);
+        const auto all=saved_world();world_page("森林地图");world_pointer_prefix("蘑菇森林");advance(2800);
+        assert(saved_world().seeds==all.seeds&&"revisiting a discovered habitat cannot farm seeds");
+        const auto settled=saved();start_ui();advance(240);assert(saved().state.scene==ch::Scene::Forest&&saved_world().visited_mask==all.visited_mask);
+        assert(settled.state.coins==old_pet.state.coins&&settled.state.inventory[0]==old_pet.state.inventory[0]);
+        assert(blobs.at("network-fixture")==network&&blobs.at("alarm")==alarm_blob);
+        // One delayed handler must still arrive, even if no midpoint frame ran.
+        world_page("森林地图");world_pointer_prefix("林间草地");world_stalled_tick(3000);
+        assert(saved().state.scene==ch::Scene::Clearing&&saved_world().seeds==all.seeds);
+        auto *arrived=assert_roaming_home(CH_STAGE_BABY,ch::Scene::Clearing);
+        assert(lv_obj_get_x(arrived)==(466-ch_stages[0].pet_size*8/10+2)/4*2);
+        assert_incremental_matches_full("delayed travel applies arrival before its transient event expires");
+    }else if(mode=="world-hide"){
+        for(int stage=0;stage<CH_STAGE_COUNT;++stage)for(const auto scene:{ch::Scene::Forest,ch::Scene::Mosswood,ch::Scene::MosswoodNight}){
+            auto pet_fixture=initial;pet_fixture.state.scene=pet_fixture.state.awake_scene=scene;
+            pet_fixture.state.growth_ms=stage==0?123456:stage==1?ch::kGrowthTeenMs+1000:ch::kGrowthAdultMs;
+            rebuild(fresh(),pet_fixture);const auto before=saved();const auto found=saved_world().found_hide;
+            world_hub();pointer_button("伪装捉迷藏");world_wait_label("它藏起来啦");auto *pet=assert_pet_layout("camouflage keeps the approved form");
+            assert(source_stage(asset_source(pet))==stage&&world_body_changes(pet)>200);
+            assert_incremental_matches_full("camouflage is immediately visible without a backing rectangle");
+            pointer_tap(120,155);assert(saved_world().found_hide==found);assert(world_body_changes(assert_pet_layout("wrong search tap"))>200);
+            save_ppm(output,("world-hide-"+std::to_string(stage)+"-"+std::to_string(static_cast<int>(scene))+".ppm").c_str());
+            const auto point=pet_opaque_touch(pet);pointer_tap(point.x,point.y);assert(saved_world().found_hide==found+1);
+            assert(saved().state.strokes==before.state.strokes&&"finding camouflage must not also dispatch a petting command");
+            assert(saved().state.coins==before.state.coins&&saved().state.energy==before.state.energy);
+            advance(1800);pet=assert_pet_layout("found camouflage restores the original palette");assert(world_body_changes(pet)==0);
+            start_ui();advance(240);assert(saved_world().found_hide==found+1);
+        }
+        rebuild(fresh(),initial);world_hub();pointer_button("伪装捉迷藏");const auto before=saved();const auto counter=saved_world().found_hide;
+        advance(15400);assert(saved_world().found_hide==counter&&world_body_changes(assert_pet_layout("search timeout restores original colors"))==0);
+        assert(saved().state.health==before.state.health&&saved().state.mood==before.state.mood&&saved().state.energy==before.state.energy);
+        world_hub();pointer_button("伪装捉迷藏");pointer_button("睡觉");assert(saved().state.sleeping);assert(world_body_changes(assert_pet_layout("sleep cancels camouflage"))==0);
+    }else if(mode=="world-garden"){
+        world_page("卷尾苗圃");assert(has("种小花")&&has("种蘑菇")&&has("种蕨叶"));assert_forest_layout();save_ppm(output,"world-garden-seeds.ppm");
+        const auto seeds=saved_world().seeds;pointer_button("种小花");auto garden=saved_world();assert(garden.seeds==seeds-1&&garden.plots[0].kind==1);
+        pointer_button("收露水");pointer_button("晒太阳");garden=saved_world();assert(garden.plots[0].water==1&&garden.plots[0].sun==1);
+        assert(lv_obj_has_state(control("收露水"),LV_STATE_DISABLED)&&lv_obj_has_state(control("晒太阳"),LV_STATE_DISABLED));
+        auto *water_control=control("收露水");auto *seed_preview=world_sprite(ch_world_art::Sprite::FlowerSeed);assert(seed_preview);
+        world_stalled_tick(ch_world::kGardenActionWaitMs+500);advance(400);
+        assert(control("收露水")==water_control&&!lv_obj_has_state(water_control,LV_STATE_DISABLED)&&"cooldown must unlock without leaving the garden page");
+        world_stalled_tick(ch_world::kGardenActionWaitMs+500);advance(400);
+        assert(world_sprite(ch_world_art::Sprite::FlowerSprout)==seed_preview&&"the existing preview must advance without rebuilding the page");
+        world_return_home();pwr();assert(brightness==0);advance(ch_world::kGardenActionWaitMs+1000);pwr();
+        world_page("卷尾苗圃");assert(!lv_obj_has_state(control("收露水"),LV_STATE_DISABLED));pointer_button("收露水");
+        assert(saved_world().plots[0].water==2);world_return_home();pwr();advance(ch_world::kPlantMatureMs);pwr();
+        world_page("卷尾苗圃");assert(ch_world::mature(saved_world().plots[0]));assert_forest_layout();save_ppm(output,"world-garden-mature.ppm");
+        assert(lv_obj_has_state(control("收露水"),LV_STATE_DISABLED)&&lv_obj_has_state(control("晒太阳"),LV_STATE_DISABLED));
+        const auto grown=saved_world();world_return_home();assert(world_sprite(ch_world_art::Sprite::FlowerBloom));
+        assert(world_opaque_foot(world_sprite(ch_world_art::Sprite::FlowerBloom))==ch::scene_baseline(ch::Scene::Forest));
+        assert_incremental_matches_full("matured plant remains in its original habitat");start_ui();advance(240);assert(ch_world::mature(saved_world().plots[0]));
+        pointer_scene(static_cast<int>(ch::Scene::FlowerMeadow));world_page("卷尾苗圃");pointer_button("种蘑菇");
+        assert(saved_world().plots[3].kind==2&&ch_world::mature(saved_world().plots[0]));
+        assert(saved_world().seeds==grown.seeds); // first new habitat seed pays for its new plant.
+        world_return_home();pointer_scene(0);assert(world_sprite(ch_world_art::Sprite::FlowerBloom));
+        const auto persisted=saved_world();clock_ms+=24ull*60*60*1000;lv_tick_inc(1);start_ui();advance(240);
+        assert(saved_world().powered_ms<=persisted.powered_ms+1000&&"reboot must not count wall-clock absence as plant time");
+    }else if(mode=="world-personality"){
+        world_page("小性格");assert(has("有一点黏人")&&has("最爱的小虫：苍蝇",true));assert_forest_layout();save_ppm(output,"world-personality.ppm");
+        const auto original=saved_world();world_return_home();
+        for(int i=0;i<2;++i){const auto point=pet_opaque_touch(assert_pet_layout("personality petting"));pointer_tap(point.x,point.y);advance(1800);}
+        auto changed=saved_world();assert(changed.strokes==initial.state.strokes+2&&changed.traits[2]>=original.traits[2]+4);
+        auto pet_fixture=saved();pet_fixture.state.fullness=50;rebuild(changed,pet_fixture);pointer_button("喂食");world_pointer_prefix("苍蝇 ×");advance(1800);
+        changed=saved_world();assert(changed.food_counts[3]==original.food_counts[3]+1&&changed.last_food==3&&changed.dream==0);
+        pointer_button("玩耍");pointer_button("捕虫挑战");hunt_hit();advance(ch::kGameDurationMs+1800);pointer_button("首页");
+        if(saved_world().games!=original.games+1||saved_world().dream!=1)std::fprintf(stderr,"World game receipt=%u expected=%u dream=%u clock=%llu\n",saved_world().games,original.games+1,saved_world().dream,static_cast<unsigned long long>(clock_ms));
+        assert(saved_world().games==original.games+1&&saved_world().dream==1);
+        const auto full_game_count=saved_world().games;pointer_button("玩耍");pointer_button("捕虫挑战");advance(400);pointer_button("结束");advance(1500);
+        assert(saved_world().games==full_game_count&&"stopping early must not record a completed dream game");
+        const auto done=saved_world();start_ui();advance(240);assert(saved_world().food_counts[3]==done.food_counts[3]&&saved_world().traits[2]==done.traits[2]);
+    }else if(mode=="world-neighbors"){
+        for(int who=0;who<3;++who){
+            auto state=fresh();state.ambient_cursor=1;state.ambient_wait_ms=0;state.neighbor_visits[who]=2;state.gift_wait_ms=0;
+            ch_hw::status.hour=who==0?7:who==1?12:20;rebuild(state,initial);
+            const auto a=static_cast<ch_world_art::Sprite>(who*2),b=static_cast<ch_world_art::Sprite>(who*2+1);
+            const auto deadline=clock_ms+18000;while(!world_sprite(a)&&!world_sprite(b)&&clock_ms<deadline)advance(40);
+            assert(world_sprite(a)||world_sprite(b));advance(2200);auto *neighbor=world_sprite(a)?world_sprite(a):world_sprite(b);assert(neighbor);
+            assert_empty_pixels_show_backdrop(neighbor,{{0,0},{31,0},{0,31},{31,31}},"neighbor alpha between its actual colored pixels");
+            if(who==0)assert(world_opaque_foot(neighbor)==ch::scene_baseline(ch::Scene::Forest)&&"the snail's opaque foot must rest on the branch");
+            save_ppm(output,("world-neighbor-"+std::to_string(who)+".ppm").c_str());const auto point=object_center(neighbor);pointer_tap(point.x,point.y);
+            const auto greeting=saved_world();assert(greeting.neighbor_visits[who]==3&&greeting.seeds==state.seeds+1&&greeting.gift_wait_ms>0);
+            pointer_tap(point.x,point.y);assert(saved_world().neighbor_visits[who]==3&&saved_world().seeds==greeting.seeds);
+            advance(1500);start_ui();advance(240);assert(saved_world().neighbor_visits[who]==3);world_page("森林邻居");assert_forest_layout();
+            world_return_home();state=saved_world();state.ambient_cursor=1;state.ambient_wait_ms=0;state.neighbor_visits[who]=5;state.gift_wait_ms=ch_world::kGiftWaitMs;
+            rebuild(state,initial);const auto until=clock_ms+18000;while(!world_sprite(a)&&!world_sprite(b)&&clock_ms<until)advance(40);
+            neighbor=world_sprite(a)?world_sprite(a):world_sprite(b);assert(neighbor);pointer_object(neighbor);
+            assert(saved_world().neighbor_visits[who]==6&&saved_world().seeds==state.seeds&&"a second familiar greeting cannot bypass gift cooldown");
+        }
+        // A clue is discovered by following the gaze to a real visible target.
+        ch_hw::status.hour=12;auto clue=fresh();clue.ambient_cursor=0;clue.ambient_wait_ms=0;rebuild(clue,initial);
+        auto *target=await_sprite(ch_world_art::Sprite::Clue);assert(frame_object(CH_STRETCH));assert_incremental_matches_full("gaze and clue are real transparent scene objects");
+        save_ppm(output,"world-eye-clue.ppm");pointer_object(target);assert(saved_world().found_clues==1&&saved_world().seeds==clue.seeds+1&&saved_world().clue_wait_ms>0);
+        assert(world_sprite(ch_world_art::Sprite::Seed)&&"a found seed must be carried visibly in the curled tail");
+        const auto claimed=saved_world();start_ui();advance(240);assert(saved_world().found_clues==claimed.found_clues&&saved_world().seeds==claimed.seeds);
+        // An automatic visitor spans the old 30-second encounter scan while
+        // input has been idle for longer than twenty seconds.
+        auto dawn_pet=initial;dawn_pet.state.auto_world=true;dawn_pet.state.scene_locked=false;ch_hw::status.hour=7;ch_hw::status.weather_valid=true;ch_hw::status.weather_code=0;
+        auto visitor=fresh();visitor.ambient_cursor=1;visitor.ambient_wait_ms=25000;rebuild(visitor,dawn_pet);advance(27000);
+        assert(world_sprite(ch_world_art::Sprite::Snail0)||world_sprite(ch_world_art::Sprite::Snail1));advance(4000);
+        assert(!has("清晨露珠")&&(world_sprite(ch_world_art::Sprite::Snail0)||world_sprite(ch_world_art::Sprite::Snail1))&&"old encounters must defer to a visible world visitor");
+    }else if(mode=="world-dreams"){
+        for(int dream=0;dream<3;++dream){auto state=fresh();state.dream=static_cast<uint8_t>(dream);state.last_food=2;state.last_game=3;
+            rebuild(state,initial);const auto deadline=clock_ms+24000;std::vector<lv_obj_t *> bubbles;
+            do{bubbles.clear();collect_sized(lv_screen_active(),54,44,false,bubbles);if(bubbles.empty())advance(100);}while(bubbles.empty()&&clock_ms<deadline);
+            assert(bubbles.size()==1&&frame_object(CH_SLEEP));auto *bubble=bubbles.front();assert(lv_obj_get_child_count(bubble)==1);
+            auto *content=lv_obj_get_child(bubble,0);assert(lv_obj_get_child_count(content)>0);
+            assert_empty_pixels_show_backdrop(content,{{33,0},{33,31},{0,31}},"dream content has no extra opaque plate");
+            int marks=0;auto *pet=assert_pet_layout("dream keeps calm source sleep");auto *world=lv_obj_get_parent(pet);
+            for(unsigned i=0;i<lv_obj_get_child_count(world);++i){auto *object=lv_obj_get_child(world,i);if(lv_obj_is_visible(object)&&lv_obj_get_width(object)==21&&lv_obj_get_height(object)==21)++marks;}
+            assert(marks==4);assert_pet_uncovered(pet,{bubble});assert_incremental_matches_full("dream does not disturb the sleeping body's geometry");
+            save_ppm(output,("world-dream-"+std::to_string(dream)+".ppm").c_str());pointer_button("叫醒");advance(1500);
+            bubbles.clear();collect_sized(lv_screen_active(),54,44,false,bubbles);assert(bubbles.empty());
+        }
+    }else if(mode=="world-accidents"){
+        for(int stage=0;stage<CH_STAGE_COUNT;++stage)for(const int cursor:{2,5,7}){
+            auto state=fresh();state.ambient_cursor=static_cast<uint8_t>(cursor);state.ambient_wait_ms=0;auto pet_fixture=initial;
+            pet_fixture.state.growth_ms=stage==0?123456:stage==1?ch::kGrowthTeenMs+1000:ch::kGrowthAdultMs;rebuild(state,pet_fixture);
+            const auto pose=cursor==2?CH_DIZZY:cursor==5?CH_EAT:CH_WALK;const auto until=clock_ms+18000;
+            while(!frame_object(pose)&&clock_ms<until)advance(40);assert(frame_object(pose));
+            auto *pet=assert_pet_layout("rare accident uses a genuine approved pose");assert(source_stage(asset_source(pet))==stage);
+            if(cursor==2){assert(world_sprite(ch_world_art::Sprite::Leaf0)||world_sprite(ch_world_art::Sprite::Leaf1));}
+            if(cursor==5){const auto open_until=clock_ms+1800;while(!world_sprite(ch_world_art::Sprite::Leaf0)&&clock_ms<open_until)advance(40);assert(world_sprite(ch_world_art::Sprite::Leaf0));assert_capture_mouth(stage);}
+            if(cursor==7){int previous_x=lv_obj_get_x(pet),left_steps=0,right_steps=0;
+                for(int step=0;step<12;++step){advance(120);pet=assert_pet_layout("tail chase follows a short route");const int dx=lv_obj_get_x(pet)-previous_x;
+                    if(std::abs(dx)>=4){assert(displayed_mirrored(pet)==(dx<0)&&"tail chase must face the actual direction of its visible steps");if(dx<0)++left_steps;else ++right_steps;}previous_x=lv_obj_get_x(pet);}
+                assert(left_steps&&right_steps);
+            }
+            assert_incremental_matches_full("rare accident overlays preserve partial redraws");save_ppm(output,("world-accident-"+std::to_string(stage)+"-"+std::to_string(cursor)+".ppm").c_str());
+            advance(3200);assert(saved().state.coins==initial.state.coins&&saved().state.meals==initial.state.meals&&saved().state.strokes==initial.state.strokes);
+        }
+        auto rain_pet=initial;rain_pet.state.auto_world=true;rain_pet.state.scene_locked=false;ch_hw::status.weather_valid=true;ch_hw::status.weather_code=0;
+        auto rain_state=fresh();rain_state.ambient_wait_ms=0;rain_state.ambient_cursor=0;rebuild(rain_state,rain_pet);assert(world_sprite(ch_world_art::Sprite::Clue));
+        ch_hw::status.weather_code=61;advance(80);assert(frame_object(CH_SHELTER)&&!world_sprite(ch_world_art::Sprite::Clue));assert_incremental_matches_full("rain immediately restores the genuine leaf shelter pose");
+        ch_hw::status.weather_valid=false;
+        auto deferred=fresh();deferred.ambient_wait_ms=0;deferred.ambient_cursor=2;rebuild(deferred,initial);pointer_button("主菜单");advance(20000);
+        assert(!frame_object(CH_DIZZY)||!lv_obj_is_visible(frame_object(CH_DIZZY)));pointer_button("首页");pwr();advance(20000);assert(brightness==0);pwr();
+        assert(!frame_object(CH_DIZZY)&&"menus and button-only dark wake must not replay a hidden accident");
+    }else if(mode=="world-skins"){
+        world_page("成年花纹");assert_forest_layout();save_ppm(output,"world-skins-locked.ppm");world_pointer_prefix("苔藓斑点");assert(saved_world().skin==0);
+        auto state=fresh();state.skin_unlocked=15;
+        for(int skin=1;skin<4;++skin){rebuild(state,initial);world_page("成年花纹");world_pointer_prefix(ch_world::skin_name(static_cast<ch_world::Skin>(skin)));assert(saved_world().skin==0);pointer_button("使用花纹");
+            assert(saved_world().skin==skin);world_return_home();auto *pet=assert_pet_layout("adult personality skin preserves the original silhouette");assert(world_body_changes(pet)>20);
+            assert_incremental_matches_full("adult pattern switch uses the existing alpha and approved body");save_ppm(output,("world-skin-"+std::to_string(skin)+".ppm").c_str());
+            pointer_button("睡觉");assert(world_body_changes(assert_pet_layout("sleep suppresses adult pattern"))==0);pointer_button("叫醒");
+            const auto selected=saved_world();start_ui();advance(240);assert(saved_world().skin==skin);
+            auto young=initial;young.state.growth_ms=123456;rebuild(selected,young);world_page("成年花纹");world_pointer_prefix("原来的花纹");assert(saved_world().skin==skin);
+            world_return_home();assert(world_body_changes(assert_pet_layout("young stages never inherit adult marks"))==0);
+        }
+        state.skin=2;auto sick=initial;sick.state.sick=true;sick.state.health=30;sick.state.sickness_cause=ch::SicknessCause::Hunger;rebuild(state,sick);
+        auto *pet=assert_pet_layout("sickness overrides an equipped adult skin");assert(frame_object(CH_SICK)==pet&&world_body_changes(pet)>0);
+    }else if(mode=="world-invalid"){
+        const auto broken=blobs.at("life"),network=blobs.at("network-fixture"),alarm_record=blobs.at("alarm");const auto pet_before=saved();
+        pointer_button("主菜单");pointer_button("场景");pointer_button("森林生活");assert(has("森林生活记录不可用",true));assert(blobs.at("life")==broken);
+        boot();pointer_button("睡觉");advance(6000);start_ui();advance(240);assert(blobs.at("life")==broken&&saved().state.sleeping);
+        assert(saved().state.coins==pet_before.state.coins&&blobs.at("network-fixture")==network&&blobs.at("alarm")==alarm_record);
+    }else if(mode=="world-save-failure"){
+        world_page("卷尾苗圃");const auto before=saved_world();const auto record=blobs.at("life");fail_world_write=true;
+        pointer_button("种小花");assert(has("保存结果待确认",true)&&blobs.at("life")==record);
+        fail_world_write=false;boot();advance(1500);assert(saved_world().seeds==before.seeds&&saved_world().plots[0].kind==0);
+        pointer_button("主菜单");pointer_button("场景");pointer_button("森林生活");assert(has("保存结果待确认",true));
+        start_ui();advance(240);world_page("卷尾苗圃");pointer_button("种小花");assert(saved_world().plots[0].kind==1&&saved_world().seeds==before.seeds-1);
+    }else assert(false&&"world mode must have real feature-specific assertions");
+}
+
+static std::string review_label_text(lv_obj_t *root){
+    std::string result;if(!root||!lv_obj_is_visible(root))return result;
+    if(lv_obj_check_type(root,&lv_label_class))result=lv_label_get_text(root);
+    for(unsigned i=0;i<lv_obj_get_child_count(root);++i){const auto next=review_label_text(lv_obj_get_child(root,i));if(!next.empty()){if(!result.empty())result+='\n';result+=next;}}
+    return result;
+}
+static bool review_has_countdown(const std::string &text){
+    for(size_t i=1;i+2<text.size();++i)if(text[i]==':'&&text[i-1]>='0'&&text[i-1]<='9'&&text[i+1]>='0'&&text[i+1]<='9'&&text[i+2]>='0'&&text[i+2]<='9')return true;
+    return false;
+}
+static bool review_has_refusal(){
+    const auto text=review_label_text(lv_screen_active());
+    for(const char *reason:{"先喂","先吃","先安抚","先摸","先叫醒","先治疗","先照顾","先休息","先等","等它","当前互动","正在互动","生病","肚子饿","心情不好"})if(text.find(reason)!=std::string::npos)return true;
+    return false;
+}
+static unsigned review_outline_pixels(lv_obj_t *label){
+    assert(label&&lv_obj_is_visible(label));lv_refr_now(nullptr);const auto visible=pixels;lv_area_t box;lv_obj_get_coords(label,&box);
+    lv_obj_add_flag(label,LV_OBJ_FLAG_HIDDEN);lv_refr_now(nullptr);const auto hidden=pixels;
+    lv_obj_remove_flag(label,LV_OBJ_FLAG_HIDDEN);lv_refr_now(nullptr);assert(pixels==visible);
+    const int r5=0x17>>3,g6=0x3b>>2,b5=0x2a>>3;
+    const int expected[3]={(b5<<3)|(b5>>2),(g6<<2)|(g6>>4),(r5<<3)|(r5>>2)};unsigned count=0;
+    for(int y=std::max(0,box.y1-2);y<=std::min(465,box.y2+2);++y)for(int x=std::max(0,box.x1-2);x<=std::min(465,box.x2+2);++x){
+        const size_t offset=(y*466+x)*4;bool dark=true,changed=false;
+        for(int c=0;c<3;++c){dark&=std::abs(static_cast<int>(visible[offset+c])-expected[c])<=1;changed|=visible[offset+c]!=hidden[offset+c];}
+        if(dark&&changed)++count;
+    }
+    return count;
+}
+static void check_review_ui(const std::string &mode,const Save &initial,const std::filesystem::path &output){
+    const auto rebuild=[&](Save pet,ch_world::State state){
+        fail_world_write=fail_world_after_write=fail_world_commit=false;
+        state.visited_mask|=static_cast<uint16_t>(1u<<static_cast<unsigned>(pet.state.scene));seed_world(state);seed(pet);start_ui();advance(240);
+    };
+    const auto fresh=[&]{ch_world::Model m;m.initialize(initial.state.meals,initial.state.strokes,0);m.visit(initial.state.scene);m.state.ambient_wait_ms=120000;return m.state;};
+    if(mode=="review-preserve-save"){
+        const auto network=blobs.at("network-fixture");
+        for(int version=1;version<=5;++version)for(int marker:{0,2}){
+            if(marker)integer_values["fresh_baby"]=marker;else integer_values.erase("fresh_baby");
+            uint32_t growth=0;int affinity=0;
+            if(version==1){LegacySave old;old.state.coins=999;old.state.meals=123;old.state.strokes=234;seed(old);}
+            else if(version==2){LegacySaveV2 old;old.state.coins=999;old.state.meals=123;old.state.strokes=234;seed(old);}
+            else if(version==3){LegacySaveV3 old;old.state.coins=999;old.state.meals=123;old.state.strokes=234;growth=old.state.growth_ms=ch::kGrowthTeenMs+1000;seed(old);}
+            else if(version==4){LegacySaveV4 old;old.state.care.coins=999;old.state.care.meals=123;old.state.care.strokes=234;growth=old.state.care.growth_ms=ch::kGrowthAdultMs;affinity=old.state.affinity=70;seed(old);}
+            else{auto pet=initial;pet.state.coins=999;pet.state.meals=123;pet.state.strokes=234;growth=pet.state.growth_ms=ch::kGrowthAdultMs;affinity=pet.state.affinity=70;seed(pet);}
+            const auto original=blobs.at("state");const auto writes=pet_nvs_writes;start_ui();advance(240);const auto recovered=saved();
+            assert(recovered.version==5&&recovered.state.coins==999&&recovered.state.meals==123&&recovered.state.strokes==234&&recovered.state.growth_ms>=growth&&recovered.state.affinity==affinity);
+            assert(integer_values.at("fresh_baby")==1&&blobs.at("network-fixture")==network);
+            if(version==5)assert(blobs.at("state")==original&&pet_nvs_writes==writes&&"repairing a marker must not rewrite a valid current save");
+            const auto continued=blobs.at("state");const auto all_writes=nvs_writes;start_ui();advance(120);assert(blobs.at("state")==continued&&nvs_writes==all_writes);
+        }
+        for(int marker:{0,2}){
+            if(marker)integer_values["fresh_baby"]=marker;else integer_values.erase("fresh_baby");
+            auto invalid=initial;seed(invalid);blobs.at("state")[offsetof(Save,crc)]^=1;const auto broken=blobs.at("state");const auto writes=pet_nvs_writes;
+            start_ui();advance(120);assert(has("存档不可用，原数据已保留")&&blobs.at("state")==broken&&pet_nvs_writes==writes);
+        }
+        // Even an existing marker does not turn an absent record into a
+        // read-only default pet. Only this absence permits a new saved baby.
+        blobs.erase("state");integer_values["fresh_baby"]=1;const auto writes=pet_nvs_writes;start_ui();advance(120);
+        assert(saved().state.growth_ms==0&&saved().state.coins==30&&pet_nvs_writes==writes+1);
+        const auto baby=blobs.at("state");start_ui();advance(120);assert(blobs.at("state")==baby&&pet_nvs_writes==writes+1&&blobs.at("network-fixture")==network);
+    }else if(mode=="review-forest-uncertain"){
+        const auto network=blobs.at("network-fixture"),alarm_record=blobs.at("alarm");
+        for(int action=0;action<7;++action)for(int failure=0;failure<3;++failure){
+            fail_forest_write=fail_forest_after_write=fail_forest_commit=false;
+            ch_forest::Model f;f.initialize(0,initial.state.meals,initial.state.strokes);f.sync_date(20261001);for(auto &material:f.state.materials)material=20;
+            f.state.wishes[0]={static_cast<uint8_t>(action==4?ch_forest::WishKind::Food:action==5?ch_forest::WishKind::Game:ch_forest::WishKind::Pet),0,static_cast<uint8_t>(action==3?2:0),1};
+            seed_forest(f.state);rebuild(initial,fresh());
+            if(action==0||action==1)forest_workshop();
+            if(action==1)pointer_button("制作");
+            if(action==2)forest_wishes();
+            if(action==6){forest_workshop();pointer_button("季节与节日");}
+            const auto original=blobs.at("forest");
+            fail_forest_write=failure==0;fail_forest_after_write=failure==1;fail_forest_commit=failure==2;
+            if(action==0)pointer_button("林间采集 0/3");
+            if(action==1)forest_pick("制作",1);
+            if(action==2)forest_pick("暂时不做",0);
+            if(action==3){const auto point=pet_opaque_touch(assert_pet_layout("forest receipt petting failure"));pointer_tap(point.x,point.y);}
+            if(action==4){pointer_button("喂食");world_pointer_prefix("蟋蟀 ×");advance(1800);}
+            if(action==5){pointer_button("玩耍");pointer_button("捕虫挑战");hunt_hit();advance(21000);}
+            if(action==6)pointer_button("领取节日礼物");
+            assert(has("森林保存结果待确认",true));const auto attempts=forest_set_attempts;assert(attempts>0);
+            if(failure==0)assert(blobs.at("forest")==original);else assert(blobs.at("forest")!=original);
+            const auto durable=saved_forest().state;
+            if(action==0)assert(has("采集结果待确认")&&lv_obj_has_state(control("采集结果待确认"),LV_STATE_DISABLED));
+            advance(6000);assert(forest_set_attempts==attempts);
+            fail_forest_write=fail_forest_after_write=fail_forest_commit=false;start_ui();advance(240);const auto recovered=saved_forest().state;
+            assert(!std::memcmp(recovered.materials,durable.materials,sizeof(recovered.materials))&&recovered.forage_used==durable.forage_used&&recovered.crafted_mask==durable.crafted_mask&&recovered.equipped==durable.equipped&&recovered.wishes_complete==durable.wishes_complete&&recovered.holiday_mask==durable.holiday_mask);
+        }
+        assert(blobs.at("network-fixture")==network&&blobs.at("alarm")==alarm_record);
+        save_ppm(output,"forest-write-recovered.ppm");
+    }else if(mode=="review-polish"){
+        auto pet=initial;pet.state.auto_life=false;ch_hw::status.battery_valid=true;ch_hw::status.battery_percent=65;
+        rebuild(pet,fresh());assert(has("65%")&&has("10月1日")&&has("幼年")&&!has("天气待获取"));
+        for(const char *name:{"喂食","睡觉","玩耍","卫生"}){lv_area_t safe;lv_obj_get_coords(control(name),&safe);assert_inside_circle(safe);}
+        auto *menu=control("主菜单");assert(lv_obj_get_x(menu)==186&&lv_obj_get_y(menu)==40);lv_area_t area;lv_obj_get_coords(menu,&area);
+        assert_empty_pixels_show_backdrop(menu,{{0,0},{93,0},{0,29},{93,29}},"pixel button stepped corners retain the real forest backdrop");
+        lv_refr_now(nullptr);const auto normal=pixels;const auto taps=ch_hw::sound_requests.size();
+        pointer_point={(area.x1+area.x2)/2,(area.y1+area.y2)/2};pointer_down=true;advance_pointer(40);lv_refr_now(nullptr);
+        assert(lv_obj_has_state(menu,LV_STATE_PRESSED));lv_area_t pressed;lv_obj_get_coords(menu,&pressed);assert(!std::memcmp(&area,&pressed,sizeof(area)));
+        unsigned changed=0;for(int y=area.y1+4;y<area.y2-3;++y)for(int x=area.x1+4;x<area.x2-3;++x)changed+=std::memcmp(&normal[(y*466+x)*4],&pixels[(y*466+x)*4],4)!=0;
+        assert(changed>100&&"press feedback must actually change pixels immediately without moving the button");
+        assert(ch_hw::sound_requests.size()==taps);pointer_down=false;advance_pointer(80);assert_main_menu();assert(ch_hw::sound_requests.size()==taps+1);
+        pointer_button("首页");pet.state.health=30;pet.state.fullness=10;pet.state.energy=10;pet.state.mood=10;rebuild(pet,fresh());
+        for(const char *warning:{"弱","饿","困","闷"})assert(has(warning));
+        std::vector<lv_obj_t *> bars;collect_sized(lv_screen_active(),43,3,false,bars);assert(bars.size()==4);
+        for(auto *bar:bars)assert(lv_bar_get_value(bar)==(lv_obj_get_x(bar)<61?30:10));
+        assert_incremental_matches_full("low states and compact headers stay correct in partial rendering");save_ppm(output,"polish-home-low.ppm");
+        rebuild(initial,fresh());world_hub();assert_forest_layout();
+        for(const char *name:{"森林地图","伪装捉迷藏","卷尾苗圃","小性格","森林邻居","成年花纹"}){
+            auto *button=control(name);assert(lv_obj_get_child_count(button)==2);auto *caption=lv_obj_get_child(button,0),*mark=lv_obj_get_child(button,1);
+            lv_area_t ba,ca,ma;lv_obj_get_coords(button,&ba);lv_obj_get_coords(caption,&ca);lv_obj_get_coords(mark,&ma);
+            assert(ca.y1>ma.y2&&ca.y2<ba.y2&&ca.x1>=ba.x1&&ca.x2<=ba.x2&&"entry icons and names must stay separated inside their buttons");
+        }
+        save_ppm(output,"polish-forest-hub.ppm");
+        auto garden=fresh();garden.plots[0].kind=1;garden.plots[0].water=1;garden.plots[0].sun=1;garden.plots[0].water_wait_ms=60000;rebuild(initial,garden);world_page("卷尾苗圃");
+        for(const char *name:{"收露水","晒太阳"}){auto *button=control(name),*caption=lv_obj_get_child(button,0);lv_area_t ba,ca;lv_obj_get_coords(button,&ba);lv_obj_get_coords(caption,&ca);assert(ca.x1>=ba.x1+20&&ca.x2<ba.x2&&ca.y1>=ba.y1&&ca.y2<=ba.y2);}
+        assert(review_has_countdown(review_label_text(control("收露水")))&&review_label_text(control("晒太阳")).find("已完成")!=std::string::npos);
+        assert_incremental_matches_full("garden glyphs and complete cooldown captions have no clipping");save_ppm(output,"polish-garden-feedback.ppm");
+    }else if(mode=="review-preview"){
+        const auto visible_preview=[](){std::vector<lv_obj_t *> images;collect_pet_objects(lv_screen_active(),images);lv_obj_t *found=nullptr;for(auto *image:images)if(lv_obj_is_visible(image)){assert(!found);found=image;}assert(found);return found;};
+        auto adult=initial;adult.state.growth_ms=ch::kGrowthAdultMs;auto state=fresh();state.skin_unlocked=15;rebuild(adult,state);world_page("成年花纹");
+        const auto original=blobs.at("life");const auto writes=world_set_attempts;const auto source=ch_stages[CH_STAGE_ADULT].animations[CH_IDLE].frames[0];
+        auto *preview=visible_preview();assert(asset_source(preview)==source&&source_stage(asset_source(preview))==CH_STAGE_ADULT);
+        for(int pattern=1;pattern<4;++pattern){world_pointer_prefix(ch_world::skin_name(static_cast<ch_world::Skin>(pattern)));preview=visible_preview();
+            assert(blobs.at("life")==original&&world_set_attempts==writes&&"previewing any pattern must not equip or write it");
+            assert(world_body_changes(preview)>20&&has("使用花纹"));
+            const auto *image=static_cast<const lv_image_dsc_t *>(lv_image_get_src(preview));assert(image->header.w==128&&image->header.h==128&&lv_image_get_scale_x(preview)==288);
+            assert(!std::memcmp(image->data+image->header.stride*128,source->data+source->header.stride*128,128*128));
+            std::vector<lv_obj_t *> controls;collect_forest_controls(lv_screen_active(),controls);assert_pet_uncovered(preview,controls);assert_forest_layout();
+            save_ppm(output,("polish-pattern-"+std::to_string(pattern)+".ppm").c_str());
+        }
+        pointer_button("使用花纹");assert(saved_world().skin==3&&world_set_attempts==writes+1);assert(has("正在使用"));
+        world_return_home();auto *real_pet=assert_pet_layout("equipped preview uses the existing adult body on home");assert(world_body_changes(real_pet)>20);
+        start_ui();advance(240);assert(saved_world().skin==3);
+        state=fresh();rebuild(adult,state);world_page("成年花纹");const auto locked=blobs.at("life");world_pointer_prefix("苔藓斑点");assert(has("尚未解锁")&&lv_obj_has_state(control("尚未解锁"),LV_STATE_DISABLED));
+        assert(lv_color_eq(lv_obj_get_style_text_color(lv_obj_get_child(control("尚未解锁"),0),LV_PART_MAIN),lv_color_hex(0x58664f)));
+        assert(review_label_text(control("苔藓斑点")).find("栖地 1/3")!=std::string::npos&&world_body_changes(visible_preview())>20&&blobs.at("life")==locked);
+        save_ppm(output,"polish-pattern-locked.ppm");
+        auto baby=initial;rebuild(baby,state);world_page("成年花纹");world_pointer_prefix("月光青纹");assert(has("成年后可用")&&lv_obj_has_state(control("成年后可用"),LV_STATE_DISABLED)&&saved().state.growth_ms==baby.state.growth_ms);
+        save_ppm(output,"polish-pattern-baby.ppm");state=fresh();state.skin_unlocked=15;rebuild(adult,state);world_page("成年花纹");world_pointer_prefix("苔藓斑点");
+        fail_world_after_write=true;pointer_button("使用花纹");assert(has("保存结果待确认",true)&&saved_world().skin==1);const auto attempts=world_set_attempts;
+        std::vector<lv_obj_t *> hidden;collect_pet_objects(lv_screen_active(),hidden);for(auto *image:hidden)assert(!lv_obj_is_visible(image));
+        assert(lv_obj_has_state(control("使用花纹"),LV_STATE_DISABLED));advance(1200);assert(world_set_attempts==attempts);
+        fail_world_after_write=false;start_ui();advance(240);assert(saved_world().skin==1&&world_body_changes(assert_pet_layout("uncertain equip is confirmed from actual record at reboot"))>20);
+
+    }else if(mode=="review-touch"){
+        unsigned samples=0;
+        for(int stage=0;stage<3;++stage)for(const auto scene:{ch::Scene::Forest,ch::Scene::Clearing})for(bool autonomous:{false,true}){
+            std::fprintf(stderr,"Touch matrix stage=%d scene=%d autonomy=%d\n",stage,static_cast<int>(scene),autonomous);
+            auto pet=initial;pet.state.auto_life=autonomous;pet.state.scene=pet.state.awake_scene=scene;pet.state.growth_ms=stage==0?123456:stage==1?ch::kGrowthTeenMs+1000:ch::kGrowthAdultMs;
+            rebuild(pet,fresh());if(!has("森林探索"))std::fprintf(stderr,"Gate unavailable: %s\n",review_label_text(lv_screen_active()).c_str());auto *gate=control("森林探索");lv_area_t click_area;lv_obj_get_click_area(gate,&click_area);
+            assert(lv_area_get_width(&click_area)>=44&&lv_area_get_height(&click_area)>=44);
+            assert_pet_uncovered(assert_pet_layout("forest entrance stays below the actual feet"),{gate});
+            for(const int x:{click_area.x1+1,(click_area.x1+click_area.x2)/2,click_area.x2-1})for(int y=click_area.y1+1;y<click_area.y2;y+=2){
+                rebuild(pet,fresh());const auto before=saved();pointer_tap(x,y);
+                assert(has("森林地图")&&has("伪装捉迷藏")&&"every part of the forest entrance must enter the same hub");
+                assert(saved().state.strokes==before.state.strokes&&"forest entrance must not also pet the animal");++samples;
+            }
+            rebuild(pet,fresh());const auto before=saved();auto *actor=assert_pet_layout("petting remains available beside forest entrance");const auto point=pet_opaque_touch(actor);pointer_tap(point.x,point.y);assert(saved().state.strokes==before.state.strokes+1);
+            rebuild(pet,fresh());pointer_button("喂食");assert(has("今天想捉哪只小虫？"));pointer_button("返回");pointer_button("玩耍");assert(has("一起玩耍"));pointer_button("首页");pointer_button("卫生");assert(has("让卷卷清清爽爽"));
+        }
+        std::printf("Forest entrance full hit areas: %u real pointer samples across all stages, both terrains and autonomy settings.\n",samples);
+        rebuild(initial,fresh());assert(has("森林探索"));save_ppm(output,"review-home-entry.ppm");
+    }else if(mode=="review-eligibility"){
+        for(int condition=0;condition<7;++condition)for(bool travel:{false,true}){
+            auto pet=initial;if(condition==0)pet.state.mood=30;if(condition==1)pet.state.fullness=8;
+            if(condition==2)pet.state.health=35;if(condition==3){pet.state.sleeping=true;pet.state.sleep_reason=ch::SleepReason::Manual;}
+            if(condition==4){pet.state.sick=true;pet.state.sickness_cause=ch::SicknessCause::Dirt;pet.state.health=70;}
+            rebuild(pet,fresh());
+            if(condition==5){const auto point=pet_opaque_touch(assert_pet_layout("manual petting blocks new world actions"));pointer_tap(point.x,point.y);}
+            if(condition==6){pointer_button("喂食");world_pointer_prefix("苍蝇 ×");}
+            world_hub();if(travel)pointer_button("森林地图");const auto before=blobs.at("life");const auto attempts=world_set_attempts;
+            if(travel)world_pointer_prefix("林间草地");else pointer_button("伪装捉迷藏");
+            assert(has(travel?"森林地图":"伪装捉迷藏")&&"rejected activity must stay on the page that explains its requirement");
+            assert(!has("沿着落叶小路出发啦")&&!has("它藏起来啦",true)&&review_has_refusal());
+            assert(world_set_attempts==attempts&&blobs.at("life")==before&&saved().state.scene==pet.state.scene);
+        }
+        rebuild(initial,fresh());world_hub();pointer_button("伪装捉迷藏");world_wait_label("它藏起来啦");assert(world_body_changes(assert_pet_layout("healthy camouflage remains playable"))>200);
+        pointer_button("睡觉");pointer_button("叫醒");advance(1800);world_page("森林地图");world_pointer_prefix("林间草地");advance(3000);assert(saved().state.scene==ch::Scene::Clearing);
+        save_ppm(output,"review-valid-travel.ppm");
+    }else if(mode=="review-render"){
+        struct Paint {unsigned calls;uint64_t pixels;};
+        const auto measure=[&](bool planted){
+            auto pet=initial;pet.state.auto_life=false;auto state=fresh();if(planted){auto &plot=state.plots[0];plot.kind=1;plot.growth_ms=ch_world::kPlantMatureMs;plot.water=2;plot.sun=1;}
+            rebuild(pet,state);advance(2000);lv_refr_now(nullptr);const auto calls=flush_calls;const auto area=flushed_pixels;advance(4000);lv_refr_now(nullptr);
+            const Paint result{flush_calls-calls,flushed_pixels-area};assert_incremental_matches_full("stable planted scene still matches a complete redraw");return result;
+        };
+        const auto empty=measure(false),plant=measure(true);
+        std::printf("Stable four-second paint baseline=%u/%llu planted=%u/%llu\n",empty.calls,static_cast<unsigned long long>(empty.pixels),plant.calls,static_cast<unsigned long long>(plant.pixels));
+        assert(plant.calls<=empty.calls+2&&plant.pixels<=empty.pixels*135/100+4096&&"a static plant must not invalidate at 25Hz");
+        // Header readability comes from actual dark edge pixels, not from an
+        // unsupported style flag or an opaque rectangle covering the pet.
+        for(int stage=0;stage<3;++stage)for(const auto scene:{ch::Scene::Forest,ch::Scene::FlowerMeadow,ch::Scene::CanopyNight}){
+            auto pet=initial;pet.state.auto_life=false;pet.state.scene=pet.state.awake_scene=scene;pet.state.growth_ms=stage==0?123456:stage==1?ch::kGrowthTeenMs+1000:ch::kGrowthAdultMs;
+            rebuild(pet,fresh());auto *clock=find_text(lv_screen_active(),"12:34");auto *date=find_text(lv_screen_active(),"10月1日",true);assert(clock&&date);
+            assert(review_outline_pixels(clock)>=12&&review_outline_pixels(date)>=12&&"light header text must have visible dark edge pixels over every scene");
+            assert_pet_layout("header edge rendering preserves stage dimensions");assert_incremental_matches_full("outlined header restores exactly in partial rendering");
+            save_ppm(output,("review-header-"+std::to_string(stage)+"-"+std::to_string(static_cast<int>(scene))+".ppm").c_str());
+        }
+    }else if(mode=="review-feedback"){
+        auto state=fresh();state.plots[0].kind=1;state.plots[0].water=1;state.plots[0].sun=1;state.plots[0].water_wait_ms=ch_world::kGardenActionWaitMs;rebuild(initial,state);
+        world_page("卷尾苗圃");auto *water=control("收露水"),*sun=control("晒太阳");
+        assert(review_has_countdown(review_label_text(water))&&review_label_text(sun).find("已完成")!=std::string::npos);
+        assert_forest_layout();save_ppm(output,"review-garden-countdown.ppm");
+        const auto countdown=review_label_text(water);advance(1200);assert(review_label_text(water)!=countdown);
+        world_stalled_tick(ch_world::kGardenActionWaitMs+1000);advance(500);assert(control("收露水")==water&&!lv_obj_has_state(water,LV_STATE_DISABLED));
+        assert(!review_has_countdown(review_label_text(water))&&review_label_text(sun).find("已完成")!=std::string::npos);
+        auto adult=initial;adult.state.growth_ms=ch::kGrowthAdultMs;state=fresh();state.visited_mask|=1u<<static_cast<unsigned>(ch::Scene::FlowerMeadow);auto &plot=state.plots[0];plot.kind=1;plot.water=2;plot.sun=1;plot.growth_ms=ch_world::kPlantMatureMs-5000;
+        rebuild(adult,state);world_page("成年花纹");auto *gold_label=find_text(lv_screen_active(),"花地金纹",true);assert(gold_label);auto *gold=lv_obj_get_parent(gold_label);
+        assert(review_label_text(gold).find("植物 0/1")!=std::string::npos);advance(6000);
+        assert(lv_obj_get_parent(find_text(lv_screen_active(),"花地金纹",true))==gold&&review_label_text(gold).find("已经收集")!=std::string::npos);
+        assert_forest_layout();save_ppm(output,"review-skin-live-unlock.ppm");world_return_home();world_page("森林地图");auto *current=lv_obj_get_parent(find_text(lv_screen_active(),"蘑菇森林",true));
+        assert(!lv_obj_has_state(current,LV_STATE_DISABLED)&&!lv_obj_has_flag(current,LV_OBJ_FLAG_CLICKABLE));
+        assert(lv_color_eq(lv_obj_get_style_bg_color(current,LV_PART_MAIN),lv_color_hex(0x507746)));const auto visited=saved_world().visited_mask;pointer_object(current);assert(saved_world().visited_mask==visited&&has("森林地图"));
+        save_ppm(output,"review-map-current.ppm");
+        const auto trajectory=[&](std::array<uint16_t,3> traits){auto pet=initial;auto data=fresh();for(int i=0;i<3;++i)data.traits[i]=traits[i];rebuild(pet,data);std::vector<int> x;for(int i=0;i<120;++i){advance(200);x.push_back(lv_obj_get_x(assert_pet_layout("personality formation trajectory")));}assert(*std::max_element(x.begin(),x.end())-*std::min_element(x.begin(),x.end())>16);return x;};
+        const auto neutral=trajectory({0,0,0}),mixed=trajectory({8,8,8}),formed=trajectory({0,16,0});
+        assert(mixed==neutral&&formed!=neutral&&"formation requires a single trait to reach sixteen, not a sum of partial tendencies");
+    }else if(mode=="review-nvs-uncertain"){
+        const auto other_network=blobs.at("network-fixture"),other_alarm=blobs.at("alarm");
+        for(int failure=0;failure<3;++failure){
+            rebuild(initial,fresh());world_page("卷尾苗圃");const auto before=saved_world();const auto original=blobs.at("life");
+            fail_world_write=failure==0;fail_world_after_write=failure==1;fail_world_commit=failure==2;
+            pointer_button("种小花");assert(has("保存结果待确认",true));const auto attempts=world_set_attempts;
+            if(failure==0)assert(blobs.at("life")==original);else assert(saved_world().plots[0].kind==1&&saved_world().seeds==before.seeds-1);
+            pointer_object(control("种小花"));assert(world_set_attempts==attempts&&"an uncertain operation must never be automatically retried");
+            advance(6000);assert(world_set_attempts==attempts&&has("保存结果待确认",true));save_ppm(output,("review-pending-save-"+std::to_string(failure)+".ppm").c_str());
+            fail_world_write=fail_world_after_write=fail_world_commit=false;start_ui();advance(240);
+            const auto recovered=saved_world();assert(recovered.plots[0].kind==(failure?1:0)&&recovered.seeds==before.seeds-(failure?1:0));
+            world_page("卷尾苗圃");if(failure){assert(has("收露水")&&!has("种小花"));}else{pointer_button("种小花");assert(saved_world().plots[0].kind==1&&saved_world().seeds==before.seeds-1);}
+        }
+        assert(blobs.at("network-fixture")==other_network&&blobs.at("alarm")==other_alarm);
+    }else assert(false&&"review fixes require concrete mode-specific assertions");
 }
 
 int main(int argc, char **argv) {
     assert(argc==3);
     const std::filesystem::path output(argv[1]);const std::string mode(argv[2]);std::filesystem::create_directories(output);
     diagnostic_output=output;
-    // Existing-save regressions model subsequent boots. Only fresh-baby has
-    // no marker and must discard the old care state exactly once.
+    // Existing-save regressions normally model subsequent boots. fresh-baby
+    // has no record at all; review-preserve-save also exercises missing markers.
     if(mode!="fresh-baby")integer_values["fresh_baby"]=1;
     Save initial{};initial.state.auto_life=false;initial.state.auto_world=false;initial.state.idle_minutes=0;
-    if(mode.rfind("alarm-",0)==0) {
+    const bool world_check=mode.rfind("world-",0)==0&&mode!="world-first-frame";
+    const bool review_check=mode.rfind("review-",0)==0;
+    if(world_check||review_check){
+        verified_day();initial.state.auto_life=true;initial.state.auto_world=false;initial.state.mood=60;
+        initial.state.health=100;initial.state.fullness=90;initial.state.energy=90;initial.state.cleanliness=100;
+        initial.state.scene=initial.state.awake_scene=ch::Scene::Forest;initial.state.scene_locked=true;
+        initial.state.growth_ms=mode=="world-skins"?ch::kGrowthAdultMs:123456;
+        initial.state.meals=11;initial.state.strokes=19;initial.state.coins=123;
+        blobs["network-fixture"]={1,2,3};seed_alarm();
+        ch_forest::Model old_forest;old_forest.initialize(0,11,19);old_forest.sync_date(20261001);seed_forest(old_forest.state);
+        ch_world::Model fixture;fixture.initialize(11,19,0);fixture.visit(initial.state.scene);fixture.state.ambient_wait_ms=120000;
+        if(mode=="world-garden")fixture.state.seeds=9;
+        if(mode=="world-personality"){fixture.state.traits[2]=16;fixture.state.food_counts[3]=3;}
+        if(mode=="world-dreams"){initial.state.sleeping=true;initial.state.sleep_reason=ch::SleepReason::Manual;fixture.state.last_food=2;fixture.state.dream=0;}
+        seed_world(fixture.state);
+        if(mode=="world-invalid")blobs["life"].back()^=1;
+    }
+    else if(mode.rfind("alarm-",0)==0) {
         initial.state.brightness=57;initial.state.mood=60;initial.state.growth_ms=123456;
         initial.state.companion_ms=456789;initial.state.affinity=23;initial.state.coins=91;
         initial.state.day_key=20261006;initial.state.inventory[0]=8;
@@ -1039,7 +1706,17 @@ int main(int argc, char **argv) {
         if(mode!="forest-install")seed_forest(fixture.state);
         if(mode=="forest-invalid")blobs["forest"][60]^=1;
     }
-    else if(mode=="fresh-baby") {LegacySaveV2 old;old.state.health=30;old.state.sick=true;old.state.sickness_cause=ch::SicknessCause::Dirt;old.state.coins=999;old.state.inventory[0]=99;old.state.meals=35;old.state.care_total=100;old.state.sleeping=true;old.state.sleep_reason=ch::SleepReason::Manual;old.count=2;old.serial=42;old.ids[0]=7;old.ids[1]=42;seed(old);blobs["network-fixture"]={1,2,3};}
+    else if(mode.rfind("roaming-",0)==0) {
+        verified_day();initial.state.auto_life=true;initial.state.mood=60;
+        initial.state.scene=initial.state.awake_scene=ch::Scene::Clearing;initial.state.scene_locked=true;
+        initial.state.growth_ms=mode=="roaming-baby"?1000:mode=="roaming-teen"?ch::kGrowthTeenMs+1000:ch::kGrowthAdultMs;
+    }
+    else if(mode=="scenes-expanded") {verified_day();initial.state.mood=60;blobs["network-fixture"]={1,2,3};seed_alarm();}
+    else if(mode.rfind("transparency-",0)==0) {
+        initial.state.mood=60;initial.state.fullness=20;
+        initial.state.growth_ms=mode=="transparency-baby"?1000:mode=="transparency-teen"?ch::kGrowthTeenMs+1000:ch::kGrowthAdultMs;
+    }
+    else if(mode=="fresh-baby") {blobs.erase("state");blobs["network-fixture"]={1,2,3};}
     else if(mode=="sick") {initial.state.health=30;initial.state.fullness=60;initial.state.energy=70;initial.state.sick=true;initial.state.sickness_cause=ch::SicknessCause::Hunger;}
     else if(mode=="hungry")initial.state.fullness=8;
     else if(mode=="sleep") {initial.state.sleeping=true;initial.state.sleep_reason=ch::SleepReason::Manual;}
@@ -1134,17 +1811,19 @@ int main(int argc, char **argv) {
         old.count=2;old.serial=42;old.ids[0]=7;old.ids[1]=42;seed(old);
     } else {assert(mode=="flow" || mode=="pet" || mode=="pet-partial" || mode=="pet-te-buffer");}
     if(mode!="invalidsave"&&mode!="migration"&&mode!="migration-v2"&&mode!="migration-v3"&&mode!="migration-v4"&&mode!="fresh-baby")seed(initial);
-    const auto original_blob=blobs["state"];
+    const auto original_blob=blobs.count("state")?blobs.at("state"):std::vector<uint8_t>{};
     lv_init(); auto *display = lv_display_create(466, 466);
     const bool growth_transition=mode=="growth-teen"||mode=="growth-adult";
     const bool round_layout=mode=="round-baby"||mode=="round-teen"||mode=="round-adult";
     const bool capture_check=mode=="capture-baby"||mode=="capture-teen"||mode=="capture-adult";
     const bool games_check=mode=="games-baby"||mode=="games-teen"||mode=="games-adult";
+    const bool transparency_check=mode.rfind("transparency-",0)==0;
+    const bool roaming_check=mode.rfind("roaming-",0)==0,scenes_check=mode=="scenes-expanded";
     const bool color_check=mode=="colors-baby"||mode=="colors-teen"||mode=="colors-adult";
     const bool heart_check=mode=="pet-heart-baby"||mode=="pet-heart-teen"||mode=="pet-heart-adult";
     const bool sick_stage_check=mode=="sick-stage-baby"||mode=="sick-stage-teen"||mode=="sick-stage-adult";
     const bool new_features=mode=="bond-ui"||mode.rfind("encounter-",0)==0||mode.rfind("anniversary-",0)==0;
-    const bool te_buffer = mode == "pet-te-buffer"||growth_transition||mode=="growth-paused"||round_layout||capture_check||color_check||heart_check||sick_stage_check||mode=="growth-dark"||mode=="growth-feeding"||mode=="growth-sleep"||mode=="poop-perch"||mode=="power-touch"||mode=="queued-touch"||mode=="world-first-frame"||mode=="care-info"||mode=="rain-shelter"||new_features||games_check||mode=="game-clock"||mode.rfind("alarm-",0)==0||mode.rfind("audio-",0)==0||mode.rfind("forest-",0)==0;
+    const bool te_buffer = mode == "pet-te-buffer"||growth_transition||mode=="growth-paused"||round_layout||capture_check||color_check||heart_check||sick_stage_check||mode=="growth-dark"||mode=="growth-feeding"||mode=="growth-sleep"||mode=="poop-perch"||mode=="power-touch"||mode=="queued-touch"||mode=="world-first-frame"||mode=="care-info"||mode=="rain-shelter"||new_features||games_check||transparency_check||roaming_check||scenes_check||world_check||review_check||mode=="game-clock"||mode.rfind("alarm-",0)==0||mode.rfind("audio-",0)==0||mode.rfind("forest-",0)==0;
     const bool partial = mode == "pet-partial" || te_buffer;
     lv_display_set_color_format(display, partial ? LV_COLOR_FORMAT_RGB565 : LV_COLOR_FORMAT_ARGB8888);
     static uint8_t draw_buffer[466 * 466 * 4];
@@ -1158,7 +1837,7 @@ int main(int argc, char **argv) {
     if(partial) assert(lv_display_get_render_mode(display) == LV_DISPLAY_RENDER_MODE_PARTIAL);
     if(te_buffer) lv_display_add_event_cb(display,align_display_area,LV_EVENT_INVALIDATE_AREA,nullptr);
     lv_display_set_flush_cb(display, flush);
-    if(mode=="power-touch"||mode=="standby"||mode=="queued-touch"||capture_check||round_layout||games_check||mode=="daily"||mode=="buttons-sound"||mode=="anniversary-game"||mode=="game-clock"||mode.rfind("alarm-",0)==0||mode.rfind("audio-",0)==0||mode.rfind("forest-",0)==0){
+    if(mode=="power-touch"||mode=="standby"||mode=="queued-touch"||capture_check||round_layout||games_check||transparency_check||roaming_check||scenes_check||world_check||review_check||mode=="daily"||mode=="buttons-sound"||mode=="anniversary-game"||mode=="game-clock"||mode.rfind("alarm-",0)==0||mode.rfind("audio-",0)==0||mode.rfind("forest-",0)==0){
         auto *input=lv_indev_create();lv_indev_set_type(input,LV_INDEV_TYPE_POINTER);lv_indev_set_display(input,display);lv_indev_set_read_cb(input,pointer_read);
         auto *read_timer=lv_indev_get_read_timer(input);assert(read_timer);lv_timer_set_period(read_timer,10);
         if(mode=="standby"||mode=="queued-touch")lv_indev_set_mode(input,LV_INDEV_MODE_EVENT);
@@ -1167,7 +1846,141 @@ int main(int argc, char **argv) {
     chameleon_display_bind(display);
     start_ui(); if(mode!="world-first-frame")advance(240);
 
-    if(mode.rfind("forest-",0)==0) {
+    if(review_check){check_review_ui(mode,initial,output);}
+    else if(world_check){check_world_ui(mode,initial,output);}
+    else if(roaming_check) {
+        const int stage=mode=="roaming-baby"?CH_STAGE_BABY:mode=="roaming-teen"?CH_STAGE_TEEN:CH_STAGE_ADULT;
+        for(const auto scene:{ch::Scene::Clearing,ch::Scene::Canopy}){
+            auto fixture=initial;fixture.state.scene=fixture.state.awake_scene=scene;seed(fixture);start_ui();advance(240);
+            bool left=false,right=false;int pauses=0,minimum=1000,maximum=-1000,previous_x=-1000;bool previous_walk=false;
+            std::vector<const void *> walk_frames;const auto deadline=clock_ms+180000;
+            while(clock_ms<deadline){
+                advance(200);auto *pet=assert_roaming_home(stage,scene);const int x=lv_obj_get_x(pet);
+                minimum=std::min(minimum,x);maximum=std::max(maximum,x);const bool walk=frame_object(CH_WALK)==pet;
+                if(walk){
+                    const auto *source=asset_source(pet);if(std::find(walk_frames.begin(),walk_frames.end(),source)==walk_frames.end())walk_frames.push_back(source);
+                    const bool mirrored=displayed_mirrored(pet);
+                    if(previous_walk&&x!=previous_x){assert((x<previous_x)==mirrored&&"walking pixels must travel in the direction that the real head faces");
+                        if(mirrored&&!left){left=true;save_ppm(output,(mode+"-"+std::to_string(static_cast<int>(scene))+"-left.ppm").c_str());}
+                        if(!mirrored&&!right){right=true;save_ppm(output,(mode+"-"+std::to_string(static_cast<int>(scene))+"-right.ppm").c_str());}
+                    }
+                }else if(!previous_walk&&x==previous_x)++pauses;
+                assert_incremental_matches_full("roaming source-frame movement and turns leave no dirty-region copies");
+                previous_walk=walk;previous_x=x;
+                if(left&&right&&maximum-minimum>=30&&walk_frames.size()>=3&&pauses>=3)break;
+            }
+            assert(left&&right&&maximum-minimum>=30&&walk_frames.size()>=3&&pauses>=3&&"the pet needs visible routes, real pose frames, turns and stationary rests");
+            const int moved_x=wait_walking_away(stage,scene);auto *pet=assert_roaming_home(stage,scene);
+            const int size=static_cast<int>(std::lround(ch_stages[stage].pet_size*.8));const auto strokes=saved().state.strokes;
+            pointer_tap(moved_x+size/2,std::max(132,lv_obj_get_y(pet)+size/2));
+            pet=assert_roaming_home(stage,scene);assert(frame_object(CH_PET)==pet&&!displayed_mirrored(pet));
+            assert(std::abs(lv_obj_get_x(pet)-moved_x)<=2&&saved().state.strokes==strokes+1&&"the touch target must follow a roaming pet and stop it where it stands");
+            const int touched_x=lv_obj_get_x(pet);advance(2400);assert(lv_obj_get_x(assert_roaming_home(stage,scene))==touched_x);
+            const int sleep_x=wait_walking_away(stage,scene);check_stage_sleep(stage);
+            assert(std::abs(lv_obj_get_x(assert_roaming_home(stage,scene))-sleep_x)<=2&&"sleep must not teleport a wandering pet back to the center");
+            pointer_button("叫醒");
+            const int menu_x=wait_walking_away(stage,scene);pointer_button("主菜单");advance(30000);pointer_button("首页");
+            assert(std::abs(lv_obj_get_x(assert_roaming_home(stage,scene))-menu_x)<=2&&"menus pause visible movement without replaying a stale route on return");
+            const int dark_x=wait_walking_away(stage,scene);pwr();assert(brightness==0);advance(30000);pwr();
+            assert(std::abs(lv_obj_get_x(assert_roaming_home(stage,scene))-dark_x)<=2&&"button wake must resume from the displayed position without teleporting");
+            pointer_button("喂食");pointer_button("蟋蟀 ×3");advance(450);
+            pet=assert_pet_layout("feeding preserves the roaming home scale");assert(frame_object(CH_EAT)==pet&&!displayed_mirrored(pet));
+            assert_capture_mouth(stage);assert_insect_transparent(capture_insect(stage),"feeding while standing at a roaming position");advance(1600);
+            pointer_button("玩耍");pointer_button("捕虫挑战");assert_running_game_layout(0);hunt_hit();advance(450);assert_capture_mouth(stage);
+            pointer_button("结束");advance(1800);assert_simple_home();
+            // Leave the old habitat while visibly away from the center. The
+            // last click is synchronous so no 40ms model tick can hide an
+            // incorrectly reused Life x/direction on the first painted page.
+            wait_walking_away(stage,scene);pointer_button("主菜单");pointer_button("场景");
+            const auto destination=scene==ch::Scene::Canopy?ch::Scene::FlowerMeadow:ch::Scene::Canopy;
+            if(static_cast<int>(destination)>=6)pointer_button("下一页");
+            click_without_advance(expanded_scene_names[static_cast<int>(destination)],true);
+            const int center=(466-size+2)/4*2;pet=assert_roaming_home(stage,destination);
+            assert(lv_obj_get_x(pet)==center&&!displayed_mirrored(pet)&&"scene selection must reset the displayed Life before its first frame");
+            assert_incremental_matches_full("scene selection cannot flash a previous habitat's off-center sprite");
+            advance(40);assert(lv_obj_get_x(assert_roaming_home(stage,destination))==center);
+            wait_walking_away(stage,destination);start_ui();pet=assert_roaming_home(stage,destination);
+            assert(lv_obj_get_x(pet)==center&&!displayed_mirrored(pet)&&"a restarted UI must not inherit a previous session's roaming position");
+            advance(40);assert(lv_obj_get_x(assert_roaming_home(stage,destination))==center);
+        }
+        auto sick=initial;sick.state.sick=true;sick.state.sickness_cause=ch::SicknessCause::Hunger;sick.state.health=30;
+        seed(sick);start_ui();advance(240);auto *pet=assert_roaming_home(stage,ch::Scene::Clearing);const int sick_x=lv_obj_get_x(pet);advance(18000);
+        assert(frame_object(CH_SICK)&&lv_obj_get_x(assert_roaming_home(stage,ch::Scene::Clearing))==sick_x&&"an ill pet must rest instead of roaming");
+        std::puts("Roaming verified real walk frames, both head directions, route/rest cadence, circular bounds, petting target, sleep/menu/button wake, feeding and unchanged game framing.");
+    } else if(scenes_check) {
+        const auto original_alarm=blobs["alarm"],original_network=blobs["network-fixture"];
+        pointer_button("主菜单");pointer_button("场景");assert_scene_selector(0);save_ppm(output,"scenes-page-1.ppm");
+        const auto taps=ch_hw::sound_requests.size();pointer_object(control("上一页"));assert_scene_selector(0);assert(ch_hw::sound_requests.size()==taps);
+        pointer_button("下一页");assert_scene_selector(1);save_ppm(output,"scenes-page-2.ppm");
+        pointer_object(control("下一页"));assert_scene_selector(1);pointer_button("上一页");assert_scene_selector(0);pointer_button("首页");
+        uint32_t hashes[ch::kSceneCount]{};
+        for(int stage=0;stage<CH_STAGE_COUNT;++stage)for(int scene=0;scene<ch::kSceneCount;++scene){
+            auto fixture=initial;fixture.state.growth_ms=stage==0?1000:stage==1?ch::kGrowthTeenMs+1000:ch::kGrowthAdultMs;
+            seed(fixture);start_ui();advance(120);pointer_scene(scene);
+            const auto selected=static_cast<ch::Scene>(scene);assert_world_first_frame(selected,0,0x294f68,true);assert_stage(stage,"all appended scene IDs retain the selected growth form");
+            const auto *background=ch_scene_background(scene);assert(background&&background->header.w==466&&background->header.h==466&&background->header.cf==LV_COLOR_FORMAT_RGB565);
+            const uint32_t hash=crc32(background->data,background->data_size);if(stage==0)hashes[scene]=hash;else assert(hashes[scene]==hash);
+            pointer_button("喂食");assert_world_first_frame(selected,0,0x294f68,true);pointer_button("返回");
+            pointer_button("玩耍");assert_world_first_frame(selected,0,0x294f68,true);pointer_button("首页");
+            start_ui();advance(240);assert(saved().state.scene==selected&&saved().state.awake_scene==selected&&saved().state.scene_locked);
+            assert_world_first_frame(selected,0,0x294f68,true);
+            if(stage==0&&scene>=5)save_ppm(output,("scene-home-"+std::to_string(scene)+".ppm").c_str());
+            assert(saved().version==5&&blobs["state"].size()==232&&"new scene identifiers must fit the existing pet save ABI");
+        }
+        for(int a=0;a<ch::kSceneCount;++a)for(int b=0;b<a;++b)assert(hashes[a]!=hashes[b]&&"all selected day and night scenes must carry distinct actual artwork");
+        for(int day:{5,7,9}){
+            seed(initial);start_ui();advance(120);pointer_scene(day);ch_hw::status.hour=20;ch_hw::status.weather_valid=true;ch_hw::status.weather_code=0;
+            pointer_button("主菜单");pointer_button("设置");pointer_button("昼夜天气   关");pointer_button("首页");
+            assert(saved().state.auto_world&&!saved().state.scene_locked);assert_world_first_frame(static_cast<ch::Scene>(day+1),0,0x294f68,false);
+            start_ui();advance(120);assert_world_first_frame(static_cast<ch::Scene>(day+1),0,0x294f68,false);
+            ch_hw::status.hour=12;advance(120);assert_world_first_frame(static_cast<ch::Scene>(day),0,0x294f68,true);
+            ch_hw::status.weather_code=61;advance(120);assert_world_first_frame(static_cast<ch::Scene>(day),30,0x294f68,false);
+            ch_hw::status.weather_code=0;
+        }
+        assert(blobs["alarm"]==original_alarm&&blobs["network-fixture"]==original_network);
+        std::puts("Expanded scenes verified 11 choices, two readable touch pages, six distinct indexed backgrounds at native 466px, all growth stages, immediate/full repaint, V5 reboot restore and paired day/night/weather.");
+    } else if(transparency_check) {
+        const int stage=mode=="transparency-baby"?CH_STAGE_BABY:mode=="transparency-teen"?CH_STAGE_TEEN:CH_STAGE_ADULT;
+        int alpha_frames=0;
+        for(int pose=0;pose<CH_ANIM_COUNT;++pose){const auto &animation=ch_stages[stage].animations[pose];for(int f=0;f<animation.count;++f){assert_alpha_canvas(animation.frames[f]);++alpha_frames;}}
+        assert(alpha_frames==CH_STAGE_FRAME_COUNT);assert_alpha_canvas(ch_poop);
+        for(bool night:{false,true}){
+            auto fixture=initial;fixture.state.scene=fixture.state.awake_scene=night?ch::Scene::Night:ch::Scene::Forest;fixture.state.scene_locked=true;
+            seed(fixture);start_ui();advance(240);assert_stage(stage,"transparent sprite scene fixture");
+            pointer_button("玩耍");pointer_button("捕虫挑战");bool seen[4]{};
+            for(int round=0;round<12;++round){
+                assert(has("结束"));auto *insect=world_insect();seen[drawn_game_species(insect)]=true;
+                if(round==0)save_ppm(output,(mode+(night?"-night-clue.ppm":"-day-clue.ppm")).c_str());
+                assert_insect_transparent(insect,night?"night hunt clue":"day hunt clue");
+                hunt_hit();assert_insect_transparent(capture_insect(stage),"hunt clue switches to capture artwork");
+                advance(450);assert_insect_transparent(capture_insect(stage),"tongue extension carries a transparent insect");
+                advance(200);assert_insect_transparent(capture_insect(stage),"tongue retraction carries a transparent insect");
+                advance(1100);if(seen[0]&&seen[1]&&seen[2]&&seen[3])break;
+            }
+            for(bool species:seen)assert(species&&"all four actual insect drawings must be checked");
+            pointer_button("结束");advance(1700);
+            pointer_button("玩耍");pointer_button("叶下寻虫");
+            auto *answer=revealed_leaf();lv_obj_t *clue=nullptr;
+            for(uint32_t i=0;i<lv_obj_get_child_count(answer);++i){auto *child=lv_obj_get_child(answer,i);if(lv_obj_is_visible(child)&&lv_obj_get_width(child)==23&&lv_obj_get_height(child)==17)clue=child;}
+            assert_insect_transparent(clue,"leaf observation clue on a disabled card");
+            pointer_object(answer);assert_insect_transparent(clue,"locked leaf observation ignores a tap without adding a backdrop");
+            wait_leaf_input(stage);auto cards=leaf_cards();pointer_object(cards.front()==answer?cards.back():cards.front());
+            assert_insect_transparent(clue,"wrong leaf answer reveals the transparent clue");
+            advance(1000);answer=revealed_leaf();wait_leaf_input(stage);pointer_object(answer);
+            assert_insect_transparent(capture_insect(stage),"leaf hit switches to capture artwork");
+            pointer_button("结束");advance(1800);
+            // Ordinary feeding must stay transparent for every species too.
+            seed(fixture);start_ui();advance(240);
+            for(int item=0;item<4;++item){
+                seed(fixture);start_ui();advance(240);
+                pointer_button("喂食");char choice[64];std::snprintf(choice,sizeof(choice),"%s ×%d",ch::item_name(static_cast<ch::Item>(item)),fixture.state.inventory[item]);pointer_button(choice);
+                assert_insect_transparent(capture_insect(stage),"ordinary feeding insect");advance(450);
+                assert_insect_transparent(capture_insect(stage),"ordinary feeding tongue animation");advance(1300);
+            }
+            assert_incremental_matches_full("transparent insects preserve partial repaint correctness");
+        }
+        std::puts("Transparent insect pixels passed four species, hunt/leaf/capture/feeding, day/night and unchanged alpha canvases.");
+    } else if(mode.rfind("forest-",0)==0) {
         const auto original_pet=saved();const auto original_alarm=blobs["alarm"],original_network=blobs["network-fixture"];
         if(mode=="forest-install"){
             auto record=saved_forest();assert(record.state.encounters==4&&record.state.meals==11&&record.state.strokes==19&&forest_materials(record.state)==0);
@@ -1216,10 +2029,12 @@ int main(int argc, char **argv) {
                 auto *gather=lv_obj_get_parent(find_text(lv_screen_active(),"林间采集",true));pointer_object(gather);pointer_button("季节与节日");assert_forest_layout();save_ppm(output,("forest-season-"+std::to_string(i)+".ppm").c_str());}
             assert(saved_forest().state.season_seen==15);
         }else if(mode=="forest-invalid"){
-            const auto broken=blobs["forest"];assert(has("森林记录不可用，原数据已保留"));forest_workshop();pointer_button("林间采集 0/3");assert(has("森林记录不可用，原数据保留")&&blobs["forest"]==broken);
+            const auto broken=blobs["forest"];assert(has("森林记录不可用，原数据已保留"));forest_workshop();
+            assert(lv_obj_has_state(control("采集暂不可用"),LV_STATE_DISABLED));const auto attempts=forest_set_attempts;const auto sounds=ch_hw::sound_requests.size();pointer_object(control("采集暂不可用"));
+            assert(has("森林记录不可用，原数据已保留")&&blobs["forest"]==broken&&forest_set_attempts==attempts&&ch_hw::sound_requests.size()==sounds);
             pointer_button("首页");pointer_button("睡觉");advance(6000);assert(saved().state.sleeping&&blobs["forest"]==broken);start_ui();advance(120);assert(blobs["forest"]==broken);
         }else if(mode=="forest-save-failure"){
-            forest_workshop();const auto before=blobs["forest"];fail_forest_write=true;pointer_button("林间采集 0/3");assert(has("森林记录保存失败")&&blobs["forest"]==before);
+            forest_workshop();const auto before=blobs["forest"];fail_forest_write=true;pointer_button("林间采集 0/3");assert(has("森林保存结果待确认",true)&&blobs["forest"]==before);
             pointer_button("制作");assert(lv_obj_has_state(control("制作"),LV_STATE_DISABLED)==false); // The tab remains usable.
             fail_forest_write=false;start_ui();advance(120);forest_workshop();pointer_button("林间采集 0/3");assert(saved_forest().state.forage_used==1&&forest_materials(saved_forest().state)==2);
         }else if(mode=="forest-game"){
@@ -1270,7 +2085,7 @@ int main(int argc, char **argv) {
             pointer_button("返回设置");pointer_button("声音   开");
             const auto muted=ch_hw::sound_requests.size();pointer_object(control("音量调节"));pointer_object(control("试听闹钟"));assert(ch_hw::sound_requests.size()==muted&&has("请先开启声音"));
             assert_audio_layout();save_ppm(output,"audio-muted.ppm");
-            click("返回设置");click("首页");click("主菜单");click("关于");assert(has("版本 0.4.7"));
+            click("返回设置");click("首页");click("主菜单");click("关于");assert(has("版本 0.5.3"));
         } else if(mode=="audio-invalid") {
             const auto invalid=blobs["levels"];assert(has("音量未保存，原数据保留"));audio_adjust("增大",false);
             assert(blobs["levels"]==invalid&&has("音量未保存，原数据保留"));
@@ -1589,7 +2404,7 @@ int main(int argc, char **argv) {
         advance(1800);click("首页");click("玩耍");click("捕虫挑战");boot();click("卫生");click("洗澡");
         // Leaving the game properly ends it, so bathing is now valid.
         assert(saved().state.inventory[5]==1&&saved().state.cleanliness==100);
-        click("首页");click("主菜单");click("关于");assert(has("版本 0.4.7"));
+        click("首页");click("主菜单");click("关于");assert(has("版本 0.5.3"));
         for(const char *old:{"无升级与跳跃","天气模型","场景相机不是摄像头"})assert(!has(old,true));
         save_ppm(output,"about-simple.ppm");
         fixture=initial;fixture.state.fullness=20;fixture.state.energy=5;seed(fixture);start_ui();advance(120);
@@ -1703,7 +2518,7 @@ int main(int argc, char **argv) {
         assert_incremental_matches_full("queued light taps preserve full/partial pixels");
         std::printf("Queued touch: real Buffer/LVGL 10/20 ms edges survived 150 ms worker stalls, movement, two contacts, cancel/overflow, ignored dark taps and key-only wake. Physical latency remains a device check.\n");
     } else if(mode=="power-touch") {
-        assert_simple_home();assert(brightness==57&&has("电量 85%"));
+        assert_simple_home();assert(brightness==57&&has("85%"));
 
         // Watch actual paint events rather than calls to a particular helper:
         // a hidden-world status page isolates unchanged labels from animated
@@ -2034,7 +2849,7 @@ int main(int argc, char **argv) {
             assert(lv_obj_has_flag(lv_obj_get_parent(hidden.front()),LV_OBJ_FLAG_HIDDEN)&&"feeding must clear the side controls from the tongue and insect");
         }
         advance(460);assert_capture_mouth(stage);
-        auto *capture_subtitle=find_any_prefix(lv_screen_active(),"未校时 ·");assert(capture_subtitle&&lv_obj_has_flag(capture_subtitle,LV_OBJ_FLAG_HIDDEN)==(stage==CH_STAGE_ADULT));
+        auto *capture_subtitle=find_any_prefix(lv_screen_active(),"未校时");assert(capture_subtitle&&lv_obj_has_flag(capture_subtitle,LV_OBJ_FLAG_HIDDEN)==(stage==CH_STAGE_ADULT));
         save_ppm(output,(mode+"-capture.ppm").c_str());
         assert_incremental_matches_full("round feeding with side controls hidden");advance(1000);
         assert(has("喂食")&&has("睡觉")&&has("玩耍")&&has("卫生")&&"all four shortcuts must return after feeding");
@@ -2058,9 +2873,9 @@ int main(int argc, char **argv) {
         save_ppm(output,(mode+"-game-hit.ppm").c_str());click("结束");advance(1400);assert_simple_home();
         assert(saved().state.growth_ms>=initial.state.growth_ms&&integer_values["fresh_baby"]==1);
         advance(2000);click("主菜单");click("图鉴");click("开心");advance(120);
-        auto *subtitle=find_any_prefix(lv_screen_active(),"未校时 ·");assert(subtitle);
+        auto *subtitle=find_any_prefix(lv_screen_active(),"未校时");assert(subtitle);
         assert(lv_obj_has_flag(subtitle,LV_OBJ_FLAG_HIDDEN)==(stage!=CH_STAGE_BABY));
-        auto *header_time=find_text(lv_screen_active(),"--:--");assert(header_time&&has("电量未知")&&has("主菜单"));
+        auto *header_time=find_text(lv_screen_active(),"--:--");assert(header_time&&has("--%")&&has("主菜单"));
         assert(frame_object(CH_HAPPY));save_ppm(output,(mode+"-happy.ppm").c_str());
         advance(2400);assert(!lv_obj_has_flag(subtitle,LV_OBJ_FLAG_HIDDEN)&&"the date subtitle must return after the tall action");
         auto *time=find_text(lv_screen_active(),"--:--");assert(time);lv_obj_send_event(time,LV_EVENT_CLICKED,nullptr);advance(100);
@@ -2092,7 +2907,7 @@ int main(int argc, char **argv) {
         save_ppm(output,(mode+"-moment.ppm").c_str());
         for(int i=0;i<10;++i){advance(200);assert_growth_moment(previous,target);}
         click("回到森林");assert_stage(target,"growth milestone returns to the grown form");
-        auto *home_info=find_text(lv_screen_active(),target==CH_STAGE_TEEN?"未校时 · 少年":"未校时 · 成年",true);
+        auto *home_info=find_text(lv_screen_active(),target==CH_STAGE_TEEN?"少年":"成年",true);
         assert(home_info&&lv_obj_get_y(home_info)+lv_obj_get_height(home_info)<129&&"stage text must update with the actual pet and clear the adult crest");
         assert_incremental_matches_full("real stage transition");save_ppm(output,(mode+".ppm").c_str());
         growth_page();assert(has(target==CH_STAGE_TEEN?"当前：少年":"当前：成年",true));save_ppm(output,(mode+"-record.ppm").c_str());click("首页");
@@ -2213,7 +3028,7 @@ int main(int argc, char **argv) {
         // silently fall back to the default-on value after loading a save.
         start_ui();advance(120);assert(ch_hw::sound_enabled&&saved().state.sound);sound_click("主菜单");
     } else if(mode=="keys") {
-        assert_simple_home();assert(has("电量 85%")&&brightness==57);const int writes=nvs_writes;
+        assert_simple_home();assert(has("85%")&&brightness==57);const int writes=nvs_writes;
         // Requests remain queued until the UI services them; the latest request
         // wins before the timer applies a command to the panel.
         ch_hw::set_brightness(0);assert(brightness==57);
@@ -2226,10 +3041,10 @@ int main(int argc, char **argv) {
         click("状态");assert(has("照顾与状态")&&has("电量 85%"));
         pwr();assert(brightness==0);boot();assert(brightness==57&&has("照顾与状态"));
         boot();assert(has("主菜单")&&!has("照顾与状态"));
-        ch_hw::status.charging=true;advance(600);assert(has("充电 85%"));save_ppm(output,"keys-battery.ppm");
+        ch_hw::status.charging=true;advance(600);assert(has("85%"));save_ppm(output,"keys-battery.ppm");
         auto *clock_label=find_text(lv_screen_active(),"12:34");assert(clock_label);lv_obj_send_event(clock_label,LV_EVENT_CLICKED,nullptr);advance(100);
-        assert(has("充电 85%")&&has("天气"));boot();assert(has("主菜单"));
-        ch_hw::status.battery_valid=false;advance(600);assert(has("电量未知")&&!has("电量 0%"));
+        assert(has("85%")&&has("天气"));boot();assert(has("主菜单"));
+        ch_hw::status.battery_valid=false;advance(600);assert(has("--%")&&!has("0%"));
         // A timed game can finish while the display is off. Its page rebuild
         // must retain the wake cover, and the care clock/save must keep running.
         click("玩耍");click("捕虫挑战");pwr();assert(brightness==0);

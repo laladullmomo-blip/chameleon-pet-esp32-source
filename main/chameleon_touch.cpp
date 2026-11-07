@@ -128,6 +128,7 @@ void sampler(void *)
     bool active = false;
     bool gesture_cancelled = false;
     uint32_t last_valid_at = now_ms();
+    uint32_t error_wait_ms = 0;
     uint32_t active_generation = runtime.screen_generation.load(std::memory_order_acquire);
     int16_t last_x = 0;
     int16_t last_y = 0;
@@ -143,6 +144,7 @@ void sampler(void *)
             active = false;
             gesture_cancelled = false;
             initial_read = true;
+            error_wait_ms = 0;
             continue;
         }
         initial_read = false;
@@ -159,6 +161,7 @@ void sampler(void *)
             active = false;
             gesture_cancelled = false;
             initial_read = true;
+            error_wait_ms = 0;
             continue;
         }
         if (generation != active_generation) {
@@ -166,6 +169,7 @@ void sampler(void *)
             gesture_cancelled = false;
             last_valid_at = now_ms();
             active_generation = generation;
+            error_wait_ms = 0;
         }
         esp_err_t error = esp_lcd_touch_read_data(runtime.touch);
         esp_lcd_touch_point_data_t point{};
@@ -178,6 +182,7 @@ void sampler(void *)
             active = false;
             gesture_cancelled = false;
             initial_read = true;
+            error_wait_ms = 0;
             continue;
         }
         if (error != ESP_OK) {
@@ -191,8 +196,20 @@ void sampler(void *)
                     initial_read = true;
                 }
             }
+            // Preserve the first 5ms retry for an isolated bad report. Only
+            // consecutive failures add 20/40/80/100ms of recovery backoff.
+            // A delay (rather than a notification wait) prevents IRQ noise
+            // from bypassing it. Physical keys run on a different task.
+            error_wait_ms = error_wait_ms == 0 ? SAMPLE_PERIOD_MS
+                : error_wait_ms == SAMPLE_PERIOD_MS ? 20
+                : error_wait_ms >= 50 ? 100 : error_wait_ms * 2;
+            if (error_wait_ms > SAMPLE_PERIOD_MS &&
+                    !runtime.screen_off.load(std::memory_order_acquire)) {
+                vTaskDelay(wait_ticks(error_wait_ms));
+            }
             continue;
         }
+        error_wait_ms = 0;
 
         const bool pressed = count != 0;
         if (pressed) {
@@ -209,6 +226,7 @@ void sampler(void *)
             active = false;
             gesture_cancelled = false;
             initial_read = true;
+            error_wait_ms = 0;
             continue;
         }
         active = pressed;

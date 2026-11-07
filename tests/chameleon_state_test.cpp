@@ -1,5 +1,6 @@
 #include "chameleon_state.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <functional>
@@ -18,6 +19,18 @@ void same_stock(const ch::State &before, const ch::State &after) {
 ch::Life life(ch::Model &model, uint64_t now, float tilt = 0, ch::Weather weather = ch::Weather::Clear,
               int hour = 12, bool busy = false, ch::Scene scene = ch::Scene::Forest) {
     return model.life_step(now, hour, weather, tilt, scene, true, 0, busy);
+}
+ch::Life first_walk(ch::Model &model,ch::Scene scene,uint64_t &now) {
+    for (;now<=20000;now+=100) {
+        const auto out=life(model,now,0,ch::Weather::Clear,12,false,scene);
+        if(out.has_action&&out.pose==ch::Pose::Walk)return out;
+    }
+    throw std::runtime_error("pet never began its initial visible walk");
+}
+ch::Life finish_walk(ch::Model &model,ch::Scene scene,uint64_t &now,const ch::Life &started) {
+    const uint64_t end=started.start+started.duration;auto out=started;
+    while(now<end){now=std::min(end,now+100);out=life(model,now,0,ch::Weather::Clear,12,false,scene);}
+    return out;
 }
 }
 
@@ -442,6 +455,161 @@ int main() {
             s.auto_world = false; require(effective_scene(s, 22) == Scene::Clearing, "manual scene ignored");
             require(phase_for_hour(6) == Phase::Dawn && phase_for_hour(8) == Phase::Day && phase_for_hour(17) == Phase::Dusk && phase_for_hour(20) == Phase::Night, "phase edges failed");
         }},
+        {"new scene pairs retain the existing save ABI and exact legacy IDs", [] {
+            require(sizeof(State)==216&&static_cast<int>(Scene::Forest)==0&&static_cast<int>(Scene::Clearing)==1
+                &&static_cast<int>(Scene::Night)==2&&static_cast<int>(Scene::Meadow)==3&&static_cast<int>(Scene::MeadowNight)==4,
+                "scene expansion changed the shipped save ABI or IDs");
+            require(kSceneCount==11,"new forest families missing");
+            const Scene days[]={Scene::Forest,Scene::Meadow,Scene::FlowerMeadow,Scene::Mosswood,Scene::Canopy};
+            const Scene nights[]={Scene::Night,Scene::MeadowNight,Scene::FlowerNight,Scene::MosswoodNight,Scene::CanopyNight};
+            for(int pair=0;pair<5;++pair){
+                State state;state.scene=days[pair];require(effective_scene(state,22)==nights[pair],"scene family did not enter its matching night");
+                state.scene=nights[pair];require(effective_scene(state,12)==days[pair],"scene family did not enter its matching day");
+                require(!is_night_scene(days[pair])&&is_night_scene(nights[pair]),"night metadata wrong");
+                state.scene_locked=true;require(effective_scene(state,12)==nights[pair],"manual night scene lost its lock");
+            }
+            const int baselines[]={280,315,296,315,315,315,315,315,315,280,280};
+            for(int i=0;i<kSceneCount;++i){
+                Model model;const auto scene=static_cast<Scene>(i);require(model.select_scene(scene),"valid scene rejected");
+                const auto saved=model.state;model.restore(saved);require(model.state.scene==scene&&model.state.awake_scene==scene,"new scene did not survive restore");
+                require(scene_baseline(scene)==baselines[i],"scene surface baseline wrong");
+                require(is_branch(scene)==(i==0||i==2||i==9||i==10),"tree/grass metadata wrong");
+            }
+            Model invalid;require(!invalid.select_scene(static_cast<Scene>(kSceneCount)),"unknown scene accepted");
+        }},
+        {"all growth stages walk visibly in both directions without extra care costs", [] {
+            for(int stage=0;stage<3;++stage)for(const auto scene:{Scene::FlowerMeadow,Scene::Canopy}){
+                Model model;auto state=model.state;state.auto_world=false;state.growth_ms=stage==0?1000:stage==1?kGrowthTeenMs+1000:kGrowthAdultMs;
+                model.restore(state);model.set_seed(42);model.reset_life();const auto before=model.state;
+                uint64_t now=0;auto out=first_walk(model,scene,now);const float start=out.x;const bool left=out.facing_left;
+                require(out.duration>=2200&&out.duration<=8000,"walking speed escaped its source-animation pace");
+                const uint64_t end=out.start+out.duration;
+                for(now+=100;now<end;now+=100){
+                    const auto current=life(model,now,0,Weather::Clear,12,false,scene);
+                    require(current.has_action&&current.pose==Pose::Walk&&current.facing_left==left,"walking direction changed halfway through a step");
+                    require(left?current.x<=out.x:current.x>=out.x,"facing direction disagrees with displacement");out=current;
+                    require(std::abs(out.x)<=roaming_limit(model.stage(),scene),"walk left the usable route");
+                }
+                out=life(model,end,0,Weather::Clear,12,false,scene);
+                require(std::abs(out.x-start)>=roaming_limit(model.stage(),scene)*.64f,"walk remained a tiny in-place wiggle");
+                const float parked=out.x;require(!out.has_action,"completed walking never paused");
+                const auto resting=life(model,end+1000,0,Weather::Clear,12,false,scene);
+                require(resting.x==parked&&resting.facing_left==left,"standing still snapped the pet to the centre or reversed it");
+                bool seen_left=left,seen_right=!left;
+                for(now=end+1100;now<end+120000;now+=100){
+                    out=life(model,now,0,Weather::Clear,12,false,scene);
+                    if(out.has_action&&out.pose==Pose::Walk){seen_left|=out.facing_left;seen_right|=!out.facing_left;}
+                    require(std::isfinite(out.x)&&std::abs(out.x)<=roaming_limit(model.stage(),scene),"continued roaming left the route");
+                }
+                require(seen_left&&seen_right,"roaming never turned around");same_stock(before,model.state);
+                require(before.energy==model.state.energy&&before.health==model.state.health&&before.fullness==model.state.fullness,"autonomous walking charged extra care resources");
+            }
+        }},
+        {"hidden or interrupted walks freeze before they can replay stale movement", [] {
+            for(int reason=0;reason<7;++reason){
+                Model model;model.state.auto_world=false;model.set_seed(7);model.reset_life();uint64_t now=0;
+                first_walk(model,Scene::FlowerMeadow,now);now+=500;const auto visible=life(model,now,0,Weather::Clear,12,false,Scene::FlowerMeadow);
+                require(std::abs(visible.x)>0,"interruption fixture did not move");
+                if(reason==1)model.state.sleeping=true;
+                if(reason==2)model.state.sick=true;
+                if(reason==3)require(model.feed_start(Item::Fly,now),"feed fixture failed");
+                if(reason==4)model.state.auto_life=false;
+                if(reason==5)model.state.mood=20;
+                const auto stopped=model.life_step(now+60000,12,Weather::Clear,0,Scene::FlowerMeadow,reason!=0,0,reason==6);
+                require(!stopped.has_action&&stopped.x==visible.x,"hidden/busy/resting state replayed an invisible walk");
+                const auto held=model.life_step(now+120000,12,Weather::Clear,0,Scene::FlowerMeadow,reason!=0,0,reason==6);
+                require(held.x==visible.x,"interrupted walk kept drifting");
+            }
+            Model model;model.state.auto_world=false;uint64_t now=0;first_walk(model,Scene::FlowerMeadow,now);
+            now+=500;const auto visible=life(model,now,0,Weather::Clear,12,false,Scene::FlowerMeadow);
+            model.life_interaction(now+60000);const auto stopped=life(model,now+60000,0,Weather::Clear,12,false,Scene::FlowerMeadow);
+            require(stopped.x==visible.x&&!stopped.has_action&&!stopped.facing_left,"direct interaction did not freeze and face the companion");
+        }},
+        {"a delayed visible worker resumes the walking timeline without teleporting", [] {
+            Model model;model.state.auto_world=false;uint64_t now=0;first_walk(model,Scene::FlowerMeadow,now);
+            now+=500;const auto visible=life(model,now,0,Weather::Clear,12,false,Scene::FlowerMeadow);
+            const auto resumed=life(model,now+60000,0,Weather::Clear,12,false,Scene::FlowerMeadow);
+            require(resumed.has_action&&resumed.pose==Pose::Walk&&resumed.x==visible.x,"large handler gap teleported across the route");
+            const auto step=life(model,now+60100,0,Weather::Clear,12,false,Scene::FlowerMeadow);
+            require(step.x!=resumed.x&&std::abs(step.x-resumed.x)<3,"walking did not resume at its ordinary speed");
+            model.life_step(now+60200,12,Weather::Clear,0,Scene::FlowerMeadow,false);
+            const auto returned=life(model,now+360000,0,Weather::Clear,12,false,Scene::FlowerMeadow);
+            require(returned.x==step.x,"returning from a hidden page caught up offscreen movement");
+        }},
+        {"runtime personality leaves default and invalid styles on the exact original random stream", [] {
+            require(sizeof(State)==216,"life personality expanded the pet save");
+            Model original,explicit_default,invalid;
+            for(auto *m:{&original,&explicit_default,&invalid}){m->state.auto_world=false;m->state.affinity=85;m->set_seed(42);m->reset_life();}
+            explicit_default.set_life_style(0);invalid.set_life_style(2);invalid.set_life_style(255);
+            for(uint64_t now=0;now<=240000;now+=100){
+                const auto a=life(original,now),b=life(explicit_default,now),c=life(invalid,now);
+                for(const auto &candidate:{b,c})require(a.pose==candidate.pose&&a.has_action==candidate.has_action&&a.start==candidate.start&&a.duration==candidate.duration&&a.x==candidate.x&&a.facing_left==candidate.facing_left&&std::strcmp(a.note,candidate.note)==0,"default personality changed source RNG or timing");
+            }
+        }},
+        {"curious pets explore the full allowed route then pause only two to four seconds", [] {
+            for(int stage=0;stage<3;++stage)for(const auto scene:{Scene::FlowerMeadow,Scene::Canopy}){
+                Model model;model.state.auto_world=false;model.state.growth_ms=stage==0?0:stage==1?kGrowthTeenMs:kGrowthAdultMs;
+                model.set_life_style(1);model.set_seed(42);model.reset_life();uint64_t now=0;
+                const auto walk=first_walk(model,scene,now);const auto stopped=finish_walk(model,scene,now,walk);
+                require(!stopped.has_action&&std::abs(std::abs(stopped.x)-roaming_limit(model.stage(),scene))<.01f,"curious pet did not reach its usable scene boundary");
+                const uint64_t ended=now;Life next;
+                do{now+=100;next=life(model,now,0,Weather::Clear,12,false,scene);}while(!next.has_action&&now-ended<=5000);
+                require(next.has_action&&now-ended>=2000&&now-ended<=4000,"curious pause is outside two to four seconds");
+            }
+        }},
+        {"easygoing pets start later walk at ten pixels per second and pause longer", [] {
+            Model normal,slow;for(auto *m:{&normal,&slow}){m->state.auto_world=false;m->set_seed(42);m->reset_life();}
+            slow.set_life_style(2);uint64_t normal_now=0,slow_now=0;
+            const auto normal_walk=first_walk(normal,Scene::FlowerMeadow,normal_now),slow_walk=first_walk(slow,Scene::FlowerMeadow,slow_now);
+            require(slow_walk.start-normal_walk.start>=3900&&slow_walk.start-normal_walk.start<=4100,"easygoing personality did not lengthen initial quiet time");
+            const auto normal_stop=finish_walk(normal,Scene::FlowerMeadow,normal_now,normal_walk),slow_stop=finish_walk(slow,Scene::FlowerMeadow,slow_now,slow_walk);
+            require(normal_stop.x==slow_stop.x,"easygoing style changed the default reach RNG");
+            const auto expected=static_cast<uint32_t>(std::clamp(std::abs(slow_stop.x-slow_walk.x)/10.f*1000.f,2200.f,14000.f));
+            require(slow_walk.duration==expected&&slow_walk.duration>normal_walk.duration,"easygoing pet ignored its slower walking pace");
+            const uint64_t ended=slow_now;Life next;
+            do{slow_now+=100;next=life(slow,slow_now,0,Weather::Clear,12,false,Scene::FlowerMeadow);}while(!next.has_action&&slow_now-ended<=11000);
+            require(next.has_action&&slow_now-ended>=6000&&slow_now-ended<=10000,"easygoing pause is outside six to ten seconds");
+        }},
+        {"affectionate pets return toward the companion and wave without high affinity", [] {
+            Model model;model.state.auto_world=false;model.state.affinity=0;model.set_life_style(3);model.set_seed(42);model.reset_life();
+            uint64_t now=0;const auto first=first_walk(model,Scene::FlowerMeadow,now);const auto outside=finish_walk(model,Scene::FlowerMeadow,now,first);
+            require(std::abs(outside.x)>=4&&std::abs(outside.x)<=roaming_limit(model.stage(),Scene::FlowerMeadow)*.45f,"affectionate first stroll wandered too far away");
+            bool waved=false;Life next;const auto limit=now+30000;
+            do{now+=100;next=life(model,now,0,Weather::Clear,12,false,Scene::FlowerMeadow);waved|=next.has_action&&next.pose==Pose::Wave;}while(!(next.has_action&&next.pose==Pose::Walk)&&now<limit);
+            require(waved&&next.has_action&&next.pose==Pose::Walk,"affectionate pet did not wave before approaching");
+            require(next.facing_left==(outside.x>0),"affectionate approach faced away from the middle");
+            const auto middle=finish_walk(model,Scene::FlowerMeadow,now,next);
+            require(!middle.has_action&&std::abs(middle.x)<.01f&&model.state.affinity==0,"affectionate approach needs high affinity or missed the middle");
+        }},
+        {"learning a personality does not retime a walk already visible", [] {
+            Model model;model.state.auto_world=false;model.set_seed(42);model.reset_life();uint64_t now=0;
+            const auto start=first_walk(model,Scene::FlowerMeadow,now);now+=500;const auto before=life(model,now,0,Weather::Clear,12,false,Scene::FlowerMeadow);
+            model.set_life_style(2);const auto after=life(model,now,0,Weather::Clear,12,false,Scene::FlowerMeadow);
+            require(before.x==after.x&&start.start==after.start&&start.duration==after.duration,"learning a personality jumped or slowed an in-flight route");
+            model.restore(model.state);model.set_seed(42);model.reset_life();Model default_model;default_model.restore(model.state);default_model.set_seed(42);default_model.reset_life();
+            for(uint64_t time=0;time<20000;time+=100){const auto a=life(model,time),b=life(default_model,time);require(a.pose==b.pose&&a.start==b.start&&a.duration==b.duration&&a.x==b.x,"runtime personality leaked through pet restore");}
+        }},
+        {"all learned personalities preserve care spending bounds and weather interruption", [] {
+            State initial;initial.auto_world=false;Model baseline;baseline.restore(initial);
+            for(int style=1;style<=3;++style){
+                Model model;model.restore(initial);model.set_life_style(static_cast<uint8_t>(style));model.set_seed(42);model.reset_life();
+                for(uint64_t now=1000;now<=180000;now+=1000){model.tick(1000);life(model,now,70,Weather::Clear,12,false,Scene::Canopy);}
+                Model reference;reference.restore(initial);for(uint64_t now=1000;now<=180000;now+=1000){reference.tick(1000);life(reference,now,0,Weather::Clear,12,false,Scene::Canopy);}
+                same_stock(reference.state,model.state);
+                require(reference.state.health==model.state.health&&reference.state.fullness==model.state.fullness&&reference.state.energy==model.state.energy&&reference.state.mood==model.state.mood&&reference.state.cleanliness==model.state.cleanliness&&reference.state.growth_ms==model.state.growth_ms&&reference.state.companion_ms==model.state.companion_ms,"personality charged care or changed growth");
+                for(int reason=0;reason<6;++reason){
+                    Model interrupted;interrupted.restore(initial);interrupted.set_life_style(static_cast<uint8_t>(style));interrupted.set_seed(42);interrupted.reset_life();uint64_t now=0;
+                    first_walk(interrupted,Scene::FlowerMeadow,now);now+=500;const auto visible=life(interrupted,now,70,Weather::Clear,12,false,Scene::FlowerMeadow);
+                    if(reason==1)interrupted.state.sleeping=true;
+                    if(reason==2)interrupted.state.sick=true;
+                    if(reason==3)interrupted.state.auto_life=false;
+                    const auto stopped=interrupted.life_step(now+100,12,reason==4?Weather::Rain:Weather::Clear,70,Scene::FlowerMeadow,reason!=0,0,reason==5);
+                    require(stopped.x==visible.x&&!stopped.gripping&&stopped.pose!=Pose::Grip,"learned personality ignored a stop or restored tilt control");
+                    if(reason==4)require(stopped.has_action&&stopped.pose==Pose::Shelter,"personality hid the rain shelter pose");
+                    else require(!stopped.has_action,"personality kept walking while hidden busy sick or sleeping");
+                }
+            }
+        }},
         {"routine sleep needs synchronised clock then morning wakes", [] {
             Model m;
             life(m, 12000, 0, Weather::Clear, -1);
@@ -451,6 +619,15 @@ int main() {
             life(m, 30001, 0, Weather::Clear, 22);
             life(m, 40000, 0, Weather::Clear, 7);
             require(!m.state.sleeping, "morning did not wake routine");
+        }},
+        {"turning off day night preserves routine morning wake and manual sleep", [] {
+            Model m;life(m,12000,0,Weather::Clear,-1);life(m,30000,0,Weather::Clear,22);
+            require(m.state.sleeping&&m.state.sleep_reason==SleepReason::Routine,"routine did not begin");
+            m.set_world_auto(false);life(m,40000,0,Weather::Clear,23);require(m.state.sleeping,"night setting change woke routine early");
+            const auto saved=m.state;Model rebooted;rebooted.restore(saved);life(rebooted,1,0,Weather::Clear,-1);require(rebooted.state.sleeping,"unknown clock invented morning");
+            life(rebooted,2,0,Weather::Clear,7);require(!rebooted.state.sleeping,"restored routine never woke with auto_world off");
+            life(m,50000,0,Weather::Clear,7);require(!m.state.sleeping,"morning did not wake routine after toggle");
+            Model manual;manual.state.auto_world=false;manual.sleep();life(manual,50000,0,Weather::Clear,7);require(manual.state.sleeping,"manual sleep was changed by routine recovery");
         }},
         {"hidden scenes keep physiological naps and match visible care over four hours", [] {
             State initial; initial.energy=17; initial.fullness=90; initial.cleanliness=90;
@@ -566,7 +743,7 @@ int main() {
             Model m; const auto before = m.state; int walks = 0;
             for (uint64_t now = 0; now <= 600000; now += 200) {
                 const auto output = life(m, now);
-                require(output.x >= -24 && output.x <= 24 && std::isfinite(output.x), "walk position escaped scene");
+                require(output.x >= -roaming_limit(m.stage(), Scene::Forest) && output.x <= roaming_limit(m.stage(), Scene::Forest) && std::isfinite(output.x), "walk position escaped scene");
                 if (output.has_action && output.pose == Pose::Walk) ++walks;
             }
             require(walks > 0, "autonomy never walked"); same_stock(before, m.state);
@@ -603,14 +780,18 @@ int main() {
                 bool approached = false;
                 for (uint64_t now = 0; now <= 1200000; now += 100) {
                     const auto output = life(close, now, 0, Weather::Cloudy, 12, false, scene);
-                    require(std::isfinite(output.x) && output.x >= -24 && output.x <= 24,
+                    require(std::isfinite(output.x) && output.x >= -roaming_limit(close.stage(), scene) && output.x <= roaming_limit(close.stage(), scene),
                         "familiar approach escaped the existing walk limits");
                     if (output.has_action && output.pose == Pose::Walk && std::strstr(output.note, "想靠近你")) {
                         const float start = output.x;
                         require(std::abs(start) >= 4, "approach started at the centre already");
-                        const auto middle = life(close, output.start + output.duration / 2, 0, Weather::Cloudy, 12, false, scene);
-                        const auto end = life(close, output.start + output.duration, 0, Weather::Cloudy, 12, false, scene);
-                        require(std::abs(middle.x) <= std::abs(start) / 2 + 1e-5 && std::abs(end.x) < 1e-5,
+                        Life middle, end;
+                        for (uint64_t time = output.start + 100; time <= output.start + output.duration; time += 100) {
+                            const auto sample = life(close, time, 0, Weather::Cloudy, 12, false, scene);
+                            if (time <= output.start + output.duration / 2) middle = sample;
+                        }
+                        end = life(close, output.start + output.duration, 0, Weather::Cloudy, 12, false, scene);
+                        require(std::abs(middle.x) <= std::abs(start) * (.5 + 100.0 / output.duration) + 1e-5 && std::abs(end.x) < 1e-5,
                             "approach label did not describe a real centre-directed trajectory");
                         approached = true; break;
                     }
@@ -651,8 +832,10 @@ int main() {
             for (uint64_t now = 12000; now < 240000; now += 200) {
                 const auto output = life(m, now);
                 if (output.has_action && output.pose == Pose::Walk) {
+                    const auto visible = life(m, now + 500);
                     const auto stopped = life(m, now + 1200, 0, Weather::Clear, 12, true);
                     const auto held = life(m, now + 20000, 0, Weather::Clear, 12, true);
+                    require(stopped.x == visible.x, "manual input advanced an unseen route before stopping");
                     require(!held.has_action && held.x == stopped.x, "busy pet kept walking");
                     require(std::abs(stopped.x) > 0, "walk cancelled by snapping to centre");
                     found = true; break;

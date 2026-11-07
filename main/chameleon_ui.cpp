@@ -6,10 +6,15 @@
 #include "chameleon_alarm.h"
 #include "chameleon_audio.h"
 #include "chameleon_forest.h"
+#include "chameleon_forest_store.h"
 #include "chameleon_assets.h"
 #include "chameleon_mood_color.h"
 #include "chameleon_hardware.h"
 #include "chameleon_display.h"
+#include "chameleon_scene_background.h"
+#include "chameleon_world.h"
+#include "chameleon_world_store.h"
+#include "chameleon_world_art.h"
 #include "lvgl.h"
 #include "esp_timer.h"
 #include "esp_log.h"
@@ -25,11 +30,11 @@
 
 namespace {
 constexpr uint32_t PAPER=0xf5f2de,INK=0x304c31,SOFT=0xdce8bf,GREEN=0x507746;
-enum class Page {Home,Menu,Status,Feed,Game,Bag,Clean,Settings,Catalogue,About,Clock,Weather,Charging,Scenes,Network,Care,Growth,GrowthMoment,Bond,Anniversary,Alarm,Audio,Wishes,Workshop,Calendar};
-enum Cmd {Home=1,Menu,Status,Feed,Game,Bag,Clean,Settings,Catalogue,About,Clock,Weather,Charging,Scenes,Network,Pet,Sleep,Wash,EndGame,Shop,Backpack,AutoLife,AutoWorld,Sound,Idle,Provision,RefreshWeather,ClearPoop,Treat,NeedCare,Care,ClaimDaily,Growth,FinishGrowth,Bond,FinishAnniversary,Replay21,Replay30,CollectEncounter,Alarm,AlarmHourUp,AlarmHourDown,AlarmMinuteUp,AlarmMinuteDown,AlarmToggle,AlarmSave,AlarmStop,AlarmSnooze,AlarmCancelSnooze,Audio,EffectsDown,EffectsUp,AlarmVolumeDown,AlarmVolumeUp,AlarmPreview,Wishes,Workshop,Calendar,Materials,Recipes,Forage,HolidayGift,FoodBase=100,BuyBase=120,UseBase=140,SceneBase=160,MotionBase=180,GameSelectBase=240,GameOptionBase=250,HuntHit=260,CraftBase=280,WishActionBase=290,SkipWishBase=300};
+enum class Page {Home,Menu,Status,Feed,Game,Bag,Clean,Settings,Catalogue,About,Clock,Weather,Charging,Scenes,Network,Care,Growth,GrowthMoment,Bond,Anniversary,Alarm,Audio,Wishes,Workshop,Calendar,WorldHub,WorldMap,WorldGarden,WorldPersonality,WorldNeighbors,WorldSkins};
+enum Cmd {Home=1,Menu,Status,Feed,Game,Bag,Clean,Settings,Catalogue,About,Clock,Weather,Charging,Scenes,Network,Pet,Sleep,Wash,EndGame,Shop,Backpack,AutoLife,AutoWorld,Sound,Idle,Provision,RefreshWeather,ClearPoop,Treat,NeedCare,Care,ClaimDaily,Growth,FinishGrowth,Bond,FinishAnniversary,Replay21,Replay30,CollectEncounter,Alarm,AlarmHourUp,AlarmHourDown,AlarmMinuteUp,AlarmMinuteDown,AlarmToggle,AlarmSave,AlarmStop,AlarmSnooze,AlarmCancelSnooze,Audio,EffectsDown,EffectsUp,AlarmVolumeDown,AlarmVolumeUp,AlarmPreview,Wishes,Workshop,Calendar,Materials,Recipes,Forage,HolidayGift,ScenePrevious,SceneNext,FoodBase=100,BuyBase=120,UseBase=140,SceneBase=160,MotionBase=180,GameSelectBase=240,GameOptionBase=250,HuntHit=260,CraftBase=280,WishActionBase=290,SkipWishBase=300,WorldHub=320,WorldMap,WorldHide,WorldGarden,WorldPersonality,WorldNeighbors,WorldSkins,WorldClue,WorldGreet,WorldWater,WorldSun,WorldClearPlot,WorldSkinApply,WorldTravelBase=350,WorldPlantBase=370,WorldSkinBase=380};
 ch::Model model;
 ch_forest::Model forest;
-nvs_handle_t forest_storage=0;
+ch_forest_store::Store forest_store;
 bool forest_storage_ok=false,workshop_recipes=false,forest_game_recorded=true,forest_game_wish_done=false;
 uint64_t forest_last_save=0,forest_game_started=0,forest_celebrate_until=0;
 lv_obj_t *wish_button=nullptr,*forest_note=nullptr,*wish_goal[2]{},*wish_status[2]{},*wish_actions[2]{},*wish_skips[2]{};
@@ -52,6 +57,10 @@ ch_hw::Status hw;
 ch::Life living;
 ch::Scene rendered_scene=ch::Scene::Forest;
 bool storage_ok=false,shop=false,screen_dimmed=false,ambient_dimmed=false;
+int scene_page=0;
+bool current_facing_left=false;
+uint8_t current_pattern=255;
+lv_obj_t *pet_hit=nullptr;
 lv_timer_t *ui_timer=nullptr;
 constexpr uint32_t kUiActiveMs=40,kUiStandbyMs=1000;
 constexpr uint64_t kAmbientDimDelayMs=20000;
@@ -59,7 +68,9 @@ nvs_handle_t storage_handle=0;
 lv_obj_t *world=nullptr,*background=nullptr,*shade=nullptr,*face=nullptr,*tongue=nullptr,*bug=nullptr,*toast_obj=nullptr,*cover=nullptr;
 lv_obj_t *particles[18]{},*stat_labels[5]{},*bars[5]{},*info=nullptr,*time_label=nullptr,*date_label=nullptr,*life_label=nullptr,*game_buttons[3]{},*sleep_label=nullptr;
 lv_obj_t *sleep_marks[4]{},*droppings[3]{},*need_label=nullptr,*daily_labels[3]{},*daily_claim_label=nullptr,*badge_label=nullptr,*battery_label=nullptr,*badge_labels[3]{};
-lv_obj_t *care_buttons[4]{};
+lv_obj_t *care_buttons[4]{},*stat_icons[4]{},*stat_alerts[4]{};
+lv_obj_t *home_stage_label=nullptr,*home_weather_label=nullptr,*home_weather_mark=nullptr,*battery_mark=nullptr;
+int home_weather_kind=-1;
 lv_obj_t *growth_forms[2]{},*growth_sparkles[6]{},*growth_confetti[24]{};
 lv_obj_t *pet_heart=nullptr;
 lv_obj_t *bond_bar=nullptr,*anniversary_cards[2]{},*encounter_button=nullptr,*weather_city_label=nullptr;
@@ -92,7 +103,8 @@ int current_stage=-1;
 lv_obj_t *growth_bar=nullptr;
 uint8_t previous_needs=0;
 uint32_t seen_pwr=0,seen_boot=0;
-const char *scene_names[]={"蘑菇森林","林间草地","夜间森林","蓝天蘑菇草地","月夜蘑菇草地"};
+const char *scene_names[]={"蘑菇森林","林间草地","夜间森林","蓝天蘑菇草地","月夜蘑菇草地","林间花地","月光花地","苔藓蘑菇林","萤火苔藓林","高处树冠","星光树冠"};
+static_assert(sizeof(scene_names)/sizeof(scene_names[0])==ch::kSceneCount);
 const char *pose_names[]={"待机","开心","捕食","睡觉","走路","眨眼","伸懒腰","打招呼","眩晕","生气","生病","洗澡","抚摸","抓紧树枝","避雨"};
 const uint32_t stat_colors[]={0xec8794,0xe5ad63,0xcfba62,0x90b66b,0x79b7b0};
 const char *stat_names[]={"健康","饱腹","精力","心情","清洁"};
@@ -115,12 +127,28 @@ void forest_refresh();
 void forest_draw(uint64_t now,ch::Weather weather);
 void forest_attention(uint64_t now);
 bool forest_save(bool force=false);
+bool forest_uncertain(){return forest_store.last_save_status()==ch_forest_store::SaveStatus::Uncertain;}
+const char *forest_storage_message(){return forest_uncertain()?"森林保存结果待确认，重启后查看":"森林记录不可用，原数据已保留";}
 void forest_game_finish(uint64_t now);
+void wild_create();
+void wild_reset_view();
+void wild_input();
+void wild_load(bool ready);
+bool wild_save(bool force=false);
+void wild_cancel();
+void wild_hide_gate();
+const char *need_summary();
+void wild_record_food(uint8_t food);
+void wild_record_pet();
+void wild_record_game(uint8_t game);
+bool wild_say(const char *text);
 bool forest_page(){return page==Page::Wishes||page==Page::Workshop||page==Page::Calendar;}
 bool game_capture_active(uint64_t now){return game_capture&&now>=game_capture_start&&now-game_capture_start<ch::kFeedDurationMs;}
-void say(const char *text){if(forest_page()&&forest_note){set_label_text(forest_note,text);toast_until=now_ms()+4000;return;}if(page==Page::Game&&game_hint){set_label_text(game_hint,text);toast_until=now_ms()+2400;return;}if(toast_obj){lv_label_set_text(toast_obj,text);lv_obj_remove_flag(toast_obj,LV_OBJ_FLAG_HIDDEN);if(page==Page::Home&&need_label)lv_obj_add_flag(lv_obj_get_parent(need_label),LV_OBJ_FLAG_HIDDEN);toast_until=now_ms()+2400;}}
+void say(const char *text){if(storage_ok&&forest_uncertain()&&(page==Page::Home||page==Page::Game||forest_page()))text=forest_storage_message();if(wild_say(text))return;if(forest_page()&&forest_note){set_label_text(forest_note,text);toast_until=now_ms()+4000;return;}if(page==Page::Game&&game_hint){set_label_text(game_hint,text);toast_until=now_ms()+2400;return;}if(toast_obj){lv_label_set_text(toast_obj,text);lv_obj_remove_flag(toast_obj,LV_OBJ_FLAG_HIDDEN);if(page==Page::Home&&need_label){wild_hide_gate();lv_obj_add_flag(lv_obj_get_parent(need_label),LV_OBJ_FLAG_HIDDEN);}toast_until=now_ms()+2400;}}
 void empty(lv_obj_t *o){lv_obj_remove_flag(o,LV_OBJ_FLAG_SCROLLABLE);lv_obj_remove_flag(o,LV_OBJ_FLAG_CLICKABLE);lv_obj_set_style_pad_all(o,0,0);lv_obj_set_style_border_width(o,0,0);lv_obj_set_style_shadow_width(o,0,0);}
 lv_obj_t *box(lv_obj_t *p,int x,int y,int w,int h,uint32_t color,int radius=0,int opacity=255){auto*o=lv_obj_create(p);empty(o);lv_obj_set_pos(o,x,y);lv_obj_set_size(o,w,h);lv_obj_set_style_bg_color(o,lv_color_hex(color),0);lv_obj_set_style_bg_opa(o,opacity,0);lv_obj_set_style_radius(o,radius,0);return o;}
+#include "chameleon_ui_style.inc"
+
 void pet_heart_create(){
  pet_heart=box(world,0,0,kPetHeartWidth,kPetHeartHeight,0,0,0);
  const uint32_t colors[]={0,0xc95683,0xf48db2,0xffcadb};
@@ -186,6 +214,24 @@ void set_label_text_fmt(lv_obj_t *object,const char *format,...){
  set_label_text(object,full);lv_free(full);
 }
 lv_obj_t *label(lv_obj_t*p,const char*text,int x,int y,int w,uint32_t color=INK,const lv_font_t*f=nullptr){auto*o=lv_label_create(p);lv_obj_set_pos(o,x,y);lv_obj_set_width(o,w);lv_obj_set_style_text_font(o,f?f:&chameleon_font_18,0);lv_obj_set_style_text_color(o,lv_color_hex(color),0);lv_obj_set_style_text_align(o,LV_TEXT_ALIGN_CENTER,0);lv_label_set_text(o,text);return o;}
+void header_outline_cb(lv_event_t *event){
+ if(lv_event_get_code(event)==LV_EVENT_REFR_EXT_DRAW_SIZE){
+  auto *extra=static_cast<int32_t *>(lv_event_get_param(event));*extra=std::max<int32_t>(*extra,1);return;
+ }
+ if(lv_event_get_code(event)!=LV_EVENT_DRAW_MAIN_BEGIN)return;
+ auto *object=static_cast<lv_obj_t *>(lv_event_get_current_target(event));
+ const char *text=lv_label_get_text(object);if(!text||!*text)return;
+ // Bitmap fonts do not use the vector-font stroke path. Draw four one-pixel
+ // offsets beneath the normal text, without a panel covering the pet's crest.
+ lv_draw_label_dsc_t outline;lv_draw_label_dsc_init(&outline);lv_obj_init_draw_label_dsc(object,LV_PART_MAIN,&outline);
+ outline.text=text;outline.color=lv_color_hex(0x173b2a);outline.text_local=0;
+ lv_area_t area;lv_obj_get_content_coords(object,&area);
+ const int offsets[4][2]={{-1,0},{1,0},{0,-1},{0,1}};
+ for(const auto &offset:offsets){auto shadow=area;shadow.x1+=offset[0];shadow.x2+=offset[0];shadow.y1+=offset[1];shadow.y2+=offset[1];lv_draw_label(lv_event_get_layer(event),&outline,&shadow);}
+}
+void readable_header(lv_obj_t *object){
+ lv_obj_add_event_cb(object,header_outline_cb,LV_EVENT_ALL,nullptr);lv_obj_refresh_ext_draw_size(object);
+}
 void icon(lv_obj_t*p,int kind,int x,int y,int scale=3){
  const char *patterns[]={"0110110/1111111/1111111/0111110/0011100/0001000","0000000/0011100/0111110/1111111/0111110/1111111","0001100/0011000/0110000/1111111/0001100/0011000/0110000","0111110/1100011/1010101/1000001/1011101/1100011/0111110","0001000/0011100/0111110/1111111/1111111/0111110/0011100","0011100/0100010/1111111/1101011/1101011/1111111/0111110","0011100/1111111/1100011/1011101/1011101/1100011/1111111","0101010/0011100/1100011/0110110/1100011/0011100/0101010","1110111/1010101/1010101/1010101/1110111/1111111","0011100/0111110/0001000/0011000/0001000/0001000/0011100","0111110/1110011/1101011/1011101/1101011/1110011/0111110","0001110/0011000/0110000/0110000/0110001/0011111/0001110"};
  const uint32_t colors[]={0xec8794,0xce9454,0xd8b956,0x739a4f,0x79b7b0,0xb88655,0x839db2,0x739153,0x6c9158,0x8e8eb5,0xdb9f5a,0x74929e};
@@ -314,95 +360,92 @@ bool audio_save(){
  if(error!=ESP_OK){audio_storage_ok=false;ESP_LOGE("chameleon","Audio save failed: %s",esp_err_to_name(error));}
  return error==ESP_OK;
 }
-struct ForestRecord {uint32_t magic=0x43484631,version=1;ch_forest::State state;uint32_t crc=0;};
-static_assert(sizeof(ForestRecord)==64&&offsetof(ForestRecord,crc)==60,"Independent forest NVS ABI");
 bool forest_save(bool force){
- if(!forest_storage_ok)return false;
- if(!force&&(!forest.dirty()||now_ms()-forest_last_save<(screen_dimmed?30000u:5000u)))return false;
- ForestRecord record{};record.state=forest.state;record.crc=crc32(&record,offsetof(ForestRecord,crc));
- esp_err_t error=nvs_set_blob(forest_storage,"forest",&record,sizeof(record));
- if(error==ESP_OK)error=nvs_commit(forest_storage);
- if(error!=ESP_OK){forest_storage_ok=false;ESP_LOGE("chameleon","Forest save failed: %s",esp_err_to_name(error));say("森林记录保存失败");}
- else forest.clear_dirty();
- forest_last_save=now_ms();return error==ESP_OK;
+ if(!forest_storage_ok||!forest_store.writable())return false;
+ if(!force&&(!forest.dirty()||now_ms()-forest_last_save<(screen_dimmed?30000u:5000u)))return true;
+ if(!forest_store.save(forest.state)){
+  forest_storage_ok=false;forest_celebrate_until=0;ESP_LOGE("chameleon","Forest write outcome uncertain; session read-only");
+  say(forest_storage_message());if(forest_page())forest_refresh();return false;
+ }
+ forest.clear_dirty();forest_last_save=now_ms();return true;
 }
 void forest_load(bool ready){
  forest.initialize(model.state.encounter_total,model.state.meals,model.state.strokes);
  forest_last_save=0;forest_celebrate_until=0;workshop_recipes=false;
- forest_storage_ok=ready&&storage_ok&&nvs_open("ch_forest",NVS_READWRITE,&forest_storage)==ESP_OK;
- if(!forest_storage_ok)return;
- size_t size=0;esp_err_t error=nvs_get_blob(forest_storage,"forest",nullptr,&size);
- if(error==ESP_ERR_NVS_NOT_FOUND){forest_save(true);return;}
- ForestRecord record{};
- if(error==ESP_OK&&size==sizeof(record))error=nvs_get_blob(forest_storage,"forest",&record,&size);else error=ESP_FAIL;
- if(error!=ESP_OK||record.magic!=0x43484631||record.version!=1||record.crc!=crc32(&record,offsetof(ForestRecord,crc))||!forest.restore(record.state)){
-  forest_storage_ok=false;ESP_LOGE("chameleon","Invalid forest record retained");return;
- }
- // Pet encounters are saved first. Recover a receipt missed during power
- // loss, without awarding old encounters on first installation.
+ auto state=forest.state;const auto status=forest_store.open(ready&&storage_ok,state);
+ forest_storage_ok=status==ch_forest_store::LoadStatus::Fresh||status==ch_forest_store::LoadStatus::Loaded;
+ if(!forest_storage_ok){ESP_LOGE("chameleon","Invalid or unavailable forest record retained");return;}
+ if(status==ch_forest_store::LoadStatus::Fresh){forest_save(true);return;}
+ forest.restore(state);
+ // Reconcile only against the saved pet receipt, never replay a failed action.
  if(forest.sync_encounters(model.state.encounter_total))forest_save(true);
 }
+
 void forest_game_finish(uint64_t now){
  if(forest_game_recorded)return;
  forest_game_recorded=true;
- const auto previous=forest.state;
+ // This callback is only reached when the model settles a completed session,
+ // not for the explicit early-stop button. Do not impose a second UI clock.
+ wild_record_game(static_cast<uint8_t>(game_session.kind()));
  if(forest_storage_ok&&forest.game(static_cast<uint8_t>(game_session.kind()),model.game_hits(),now>=forest_game_started&&now-forest_game_started>=ch::kGameDurationMs)){
   if(forest_save(true)){forest_game_wish_done=true;say("愿望完成 · 收获森林材料");}
-  else forest.restore(previous);
  }
 }
 constexpr uint32_t kFreshBabyStart=1;
-void fresh_baby_start(){
- // The user-requested baby start runs once; network settings are separate.
- model.reset();model.mark_dirty();save(true);
- if(!storage_ok)return;
+void acknowledge_start_marker(bool needed){
+ if(!needed||!storage_ok)return;
  esp_err_t e=nvs_set_u32(storage_handle,"fresh_baby",kFreshBabyStart);
  if(e==ESP_OK)e=nvs_commit(storage_handle);
- if(e!=ESP_OK){storage_ok=false;ESP_LOGE("chameleon","Fresh-start marker failed: %s",esp_err_to_name(e));}
- else ESP_LOGI("chameleon","Fresh baby pet saved; previous care state reset");
+ if(e!=ESP_OK){storage_ok=false;ESP_LOGE("chameleon","Start marker save failed; pet record retained: %s",esp_err_to_name(e));}
 }
+void fresh_baby_start(){
+ // Only load()'s confirmed NOT_FOUND path may create a new pet. The legacy
+ // marker is compatibility bookkeeping, never permission to reset a valid one.
+ model.reset();model.mark_dirty();if(save(true))acknowledge_start_marker(true);
+}
+
 void load(bool ready){
  storage_ok=ready&&nvs_open("chameleon",NVS_READWRITE,&storage_handle)==ESP_OK;
  if(!storage_ok)return;
  uint32_t start_marker=0;
  const esp_err_t marker_error=std::strcmp(ch_asset_stage(),"baby")==0?nvs_get_u32(storage_handle,"fresh_baby",&start_marker):ESP_OK;
  if(marker_error!=ESP_OK&&marker_error!=ESP_ERR_NVS_NOT_FOUND){storage_ok=false;ESP_LOGE("chameleon","Fresh-start marker read failed; save retained");return;}
- const bool fresh=std::strcmp(ch_asset_stage(),"baby")==0&&(marker_error==ESP_ERR_NVS_NOT_FOUND||start_marker!=kFreshBabyStart);
+ const bool marker_needed=std::strcmp(ch_asset_stage(),"baby")==0&&(marker_error==ESP_ERR_NVS_NOT_FOUND||start_marker!=kFreshBabyStart);
  size_t size=0;esp_err_t e=nvs_get_blob(storage_handle,"state",nullptr,&size);
- if(e==ESP_ERR_NVS_NOT_FOUND){if(fresh)fresh_baby_start();return;}
+ if(e==ESP_ERR_NVS_NOT_FOUND){fresh_baby_start();return;}
  if(e!=ESP_OK){storage_ok=false;ESP_LOGE("chameleon","Save read failed; original retained");return;}
  if(size==sizeof(SaveV1)){
   SaveV1 old{};e=nvs_get_blob(storage_handle,"state",&old,&size);
   if(e==ESP_OK&&old.magic==0x43484d31&&old.version==1&&old.crc==crc32(&old,offsetof(SaveV1,crc))&&old.count<=20){
    model.restore(migrate_v1(old.state));model.mark_dirty();
-   if(fresh){fresh_baby_start();return;}
-   // NVS commit replaces the validated entry atomically, without erasing NVS.
-   save(true);ESP_LOGI("chameleon","Migrated pet save v1 to v5");return;
+   // The validated legacy payload is upgraded without clearing it.
+   if(save(true))acknowledge_start_marker(marker_needed);
+   ESP_LOGI("chameleon","Migrated pet save v1 to v5");return;
   }
  } else if(size==sizeof(SaveV2)){
   SaveV2 old{};e=nvs_get_blob(storage_handle,"state",&old,&size);
   if(e==ESP_OK&&old.magic==0x43484d31&&old.version==2&&old.crc==crc32(&old,offsetof(SaveV2,crc))&&old.count<=20){
    model.restore(migrate_v2(old.state));model.mark_dirty();
-   if(fresh)fresh_baby_start();else save(true);
+   if(save(true))acknowledge_start_marker(marker_needed);
    ESP_LOGI("chameleon","Migrated pet save v2 to v5");return;
   }
  } else if(size==sizeof(SaveV3)){
   SaveV3 old{};e=nvs_get_blob(storage_handle,"state",&old,&size);
   if(e==ESP_OK&&old.magic==0x43484d31&&old.version==3&&old.crc==crc32(&old,offsetof(SaveV3,crc))&&old.count<=20){
    model.restore(migrate_v3(old.state));model.mark_dirty();
-   if(fresh)fresh_baby_start();else save(true);
+   if(save(true))acknowledge_start_marker(marker_needed);
    ESP_LOGI("chameleon","Migrated pet save v3 to v5");return;
   }
  } else if(size==sizeof(SaveV4)){
   SaveV4 data{};e=nvs_get_blob(storage_handle,"state",&data,&size);
   if(e==ESP_OK&&data.magic==0x43484d31&&data.version==4&&data.crc==crc32(&data,offsetof(SaveV4,crc))&&data.count<=20){
-   model.restore(data.state);model.mark_dirty();if(fresh)fresh_baby_start();else save(true);
+   model.restore(data.state);model.mark_dirty();if(save(true))acknowledge_start_marker(marker_needed);
    ESP_LOGI("chameleon","Migrated pet save v4 to v5");return;
   }
  } else if(size==sizeof(Save)){
   Save data{};e=nvs_get_blob(storage_handle,"state",&data,&size);
   if(e==ESP_OK&&data.magic==0x43484d31&&data.version==5&&data.crc==crc32(&data,offsetof(Save,crc))){
-   model.restore(data.state);if(fresh)fresh_baby_start();return;
+   model.restore(data.state);acknowledge_start_marker(marker_needed);return;
   }
  }
  // A missing first-start marker is not permission to overwrite a damaged
@@ -419,7 +462,7 @@ lv_obj_t *anniversary_plaque(uint8_t day){
 }
 void animate(ch::Pose pose,uint32_t duration=1600){manual_pose=pose;manual_start=now_ms();manual_until=manual_start+duration;}
 void wake_screen(){
- last_input=now_ms();model.life_interaction(last_input);
+ last_input=now_ms();model.life_interaction(last_input);living.has_action=false;living.facing_left=false;wild_input();
  const bool restore_brightness=screen_dimmed||ambient_dimmed;
  if(screen_dimmed){
   screen_dimmed=false;
@@ -461,7 +504,7 @@ void action_cb(lv_event_t*e){
  if(audio_change&&was_sound)sound(ch_hw::Sound::Tap);
  if(!was_sound&&model.state.sound)sound(ch_hw::Sound::Tap);
 }
-lv_obj_t *button(lv_obj_t*p,const char*text,int x,int y,int w,int h,int cmd,uint32_t color=SOFT){auto*o=lv_button_create(p);empty(o);lv_obj_add_flag(o,LV_OBJ_FLAG_CLICKABLE);lv_obj_set_pos(o,x,y);lv_obj_set_size(o,w,h);lv_obj_set_ext_click_area(o,6);lv_obj_set_style_bg_color(o,lv_color_hex(color),0);lv_obj_set_style_bg_opa(o,LV_OPA_COVER,0);lv_obj_set_style_radius(o,12,0);auto*t=label(o,text,0,0,w,color==GREEN?0xfffee3:INK);lv_obj_center(t);lv_obj_add_event_cb(o,action_cb,LV_EVENT_CLICKED,reinterpret_cast<void*>(static_cast<intptr_t>(cmd)));return o;}
+lv_obj_t *button(lv_obj_t*p,const char*text,int x,int y,int w,int h,int cmd,uint32_t color=SOFT){auto*o=lv_button_create(p);lv_obj_remove_style_all(o);empty(o);lv_obj_add_flag(o,LV_OBJ_FLAG_CLICKABLE);lv_obj_set_pos(o,x,y);lv_obj_set_size(o,w,h);lv_obj_set_ext_click_area(o,6);lv_obj_set_style_bg_color(o,lv_color_hex(color),0);lv_obj_set_style_bg_opa(o,LV_OPA_COVER,0);lv_obj_set_style_radius(o,0,0);lv_obj_set_style_bg_color(o,lv_color_mix(lv_color_hex(INK),lv_color_hex(color),45),LV_STATE_PRESSED);lv_obj_set_style_bg_color(o,lv_color_hex(0xe3e6d7),LV_STATE_DISABLED);lv_obj_set_style_recolor_opa(o,LV_OPA_TRANSP,LV_STATE_DISABLED);lv_obj_add_event_cb(o,ui_pixel_button_cb,static_cast<lv_event_code_t>(LV_EVENT_ALL|LV_EVENT_PREPROCESS),nullptr);auto*t=label(o,text,0,0,w,color==GREEN?0xfffee3:INK);lv_obj_center(t);lv_obj_set_style_text_color(t,lv_color_hex(0x58664f),LV_STATE_DISABLED);lv_obj_add_event_cb(o,ui_button_state_cb,LV_EVENT_STATE_CHANGED,nullptr);lv_obj_add_event_cb(o,action_cb,LV_EVENT_CLICKED,reinterpret_cast<void*>(static_cast<intptr_t>(cmd)));return o;}
 lv_obj_t*btn(const char*t,int x,int y,int w,int h,int cmd,uint32_t color=SOFT){return button(lv_screen_active(),t,x,y,w,h,cmd,color);}
 void title(const char*text){btn("‹",83,48,35,35,Menu);label(lv_screen_active(),text,134,53,198);}
 void bottom(){btn("首页",184,409,98,32,Home);}
@@ -482,7 +525,7 @@ void forest_art_create(){
  for(int i=0;i<8;++i){holiday_particles[i]=box(world,0,0,i%2?3:6,i%2?8:3,colors[i]);lv_obj_add_flag(holiday_particles[i],LV_OBJ_FLAG_HIDDEN);}
  forest_last_season=255;
 }
-void world_create(){world=box(lv_screen_active(),0,0,466,466,0xa6c68c);background=lv_image_create(world);lv_image_set_src(background,ch_backgrounds[static_cast<int>(rendered_scene)]);lv_image_set_pivot(background,0,0);lv_image_set_scale(background,256);lv_image_set_antialias(background,false);lv_obj_set_pos(background,0,0);shade=box(world,0,0,466,466,0x294f68,0,0);for(auto &p:particles)p=box(world,0,0,3,7,0xe0f1db,0,0);forest_art_create();face=lv_image_create(world);lv_obj_add_flag(face,LV_OBJ_FLAG_HIDDEN);current_frame=-1;current_stage=-1;lv_image_set_src(face,ch_animations[CH_IDLE].frames[0]);lv_image_set_pivot(face,0,0);lv_image_set_antialias(face,false);lv_obj_remove_flag(face,LV_OBJ_FLAG_CLICKABLE);tongue=lv_line_create(world);lv_obj_set_style_line_color(tongue,lv_color_hex(0xdf8797),0);lv_obj_set_style_line_width(tongue,4,0);lv_obj_set_style_line_rounded(tongue,false,0);lv_obj_add_flag(tongue,LV_OBJ_FLAG_HIDDEN);bug=box(world,0,0,23,17,0,0,0);if(model.feeding())bug_shape(model.feed_item());for(int i=0;i<4;++i){
+void world_create(){world=box(lv_screen_active(),0,0,466,466,0xa6c68c);background=lv_image_create(world);const auto *scene_image=ch_scene_background(static_cast<unsigned>(rendered_scene));lv_image_set_src(background,scene_image?scene_image:ch_backgrounds[ch::is_night_scene(rendered_scene)?2:0]);lv_image_set_pivot(background,0,0);lv_image_set_scale(background,256);lv_image_set_antialias(background,false);lv_obj_set_pos(background,0,0);shade=box(world,0,0,466,466,0x294f68,0,0);for(auto &p:particles)p=box(world,0,0,3,7,0xe0f1db,0,0);forest_art_create();face=lv_image_create(world);lv_obj_add_flag(face,LV_OBJ_FLAG_HIDDEN);current_frame=-1;current_stage=-1;lv_image_set_src(face,ch_animations[CH_IDLE].frames[0]);lv_image_set_pivot(face,0,0);lv_image_set_antialias(face,false);lv_obj_remove_flag(face,LV_OBJ_FLAG_CLICKABLE);tongue=lv_line_create(world);lv_obj_set_style_line_color(tongue,lv_color_hex(0xdf8797),0);lv_obj_set_style_line_width(tongue,4,0);lv_obj_set_style_line_rounded(tongue,false,0);lv_obj_add_flag(tongue,LV_OBJ_FLAG_HIDDEN);bug=box(world,0,0,23,17,0,0,0);if(model.feeding())bug_shape(model.feed_item());for(int i=0;i<4;++i){
  sleep_marks[i]=box(world,0,0,21,21,0,0,0);
  box(sleep_marks[i],0,0,18,3,0xf9ffe1);box(sleep_marks[i],12,3,3,3,0xf9ffe1);
  box(sleep_marks[i],9,6,3,3,0xf9ffe1);box(sleep_marks[i],6,9,3,3,0xf9ffe1);
@@ -497,6 +540,7 @@ void world_create(){world=box(lv_screen_active(),0,0,466,466,0xa6c68c);backgroun
  lv_obj_remove_flag(droppings[i],LV_OBJ_FLAG_CLICKABLE);
  lv_obj_add_flag(droppings[i],LV_OBJ_FLAG_HIDDEN);
  }
+ wild_create();
 }
 void insect_shape(lv_obj_t *target,ch::Item type){lv_obj_clean(target);if(type==ch::Item::Mealworm){for(int i=0;i<6;++i)box(target,i*3,6+(i%2),4,6,i%2?0xd9ae66:0xefc782);box(target,17,5,5,7,0x80502f);}else{bool roach=type==ch::Item::Cockroach,fly=type==ch::Item::Fly;box(target,4,5,roach?14:11,8,roach?0x9b673d:0x334f37);box(target,15,5,5,5,fly?0xc87955:0x4e5e32);for(int i=0;i<3;++i){box(target,3+i*5,2,2,4,0x3a4b35);box(target,2+i*5,12,2,4,0x3a4b35);}if(fly){box(target,5,0,7,5,0xe5f1e4);box(target,11,1,6,5,0xbad8dc);}}}
 void bug_shape(ch::Item type){insect_shape(bug,type);}
@@ -508,6 +552,9 @@ void reset_screen(Page next){
  for(int i=0;i<3;++i)recipe_labels[i]=recipe_actions[i]=forest_decoration[i]=nullptr;
  for(auto &v:season_particles)v=nullptr;
  for(auto &v:holiday_particles)v=nullptr;
+ home_stage_label=home_weather_label=home_weather_mark=battery_mark=nullptr;home_weather_kind=-1;
+ for(int i=0;i<4;++i)stat_icons[i]=stat_alerts[i]=nullptr;
+ pet_hit=nullptr;current_facing_left=false;current_pattern=255;wild_reset_view();
  page=next;alarm_hour=alarm_minute=alarm_toggle=alarm_note=alarm_now=alarm_cancel_button=alarm_network_button=nullptr;bond_bar=encounter_button=weather_city_label=nullptr;
  game_hint=game_hunt_hit=game_ball=nullptr;ball_dragging=false;game_drawn_insect=ch::Item::ItemCount;
  for(int i=0;i<3;++i){game_goals[i]=game_leaf_art[i]=game_leaf_bug[i]=nullptr;}
@@ -529,13 +576,26 @@ void reset_screen(Page next){
  lv_obj_set_style_bg_opa(screen,LV_OPA_COVER,0);world_create();
 }
 void panel(){if(world)lv_obj_add_flag(world,LV_OBJ_FLAG_HIDDEN);box(lv_screen_active(),0,0,466,466,PAPER,0,255);}
-void mini_stats(bool home_layout=false){const int cell=home_layout?61:74;auto*b=box(lv_screen_active(),home_layout?111:85,home_layout?388:345,cell*4,home_layout?52:58,0xf5f5dc,home_layout?20:14,235);for(int i=0;i<4;++i){icon(b,i,(cell-14)/2+i*cell,5,2);stat_labels[i]=label(b,"",i*cell,home_layout?26:28,cell,INK,&lv_font_montserrat_20);}}
+void mini_stats(bool home_layout=false){
+ const int cell=home_layout?61:74;auto*b=box(lv_screen_active(),home_layout?111:85,home_layout?388:345,cell*4,home_layout?52:58,0xf5f5dc,4,245);
+ const uint32_t colors[]={0xcc657c,0xb57a37,0xb69a2d,0x70984c};
+ for(int i=0;i<4;++i){
+  stat_icons[i]=ui_mark(b,static_cast<UiMark>(i),i*cell+(cell-23)/2,1,3,colors[i],true);
+  stat_alerts[i]=label(b,"",i*cell+36,2,22,0x913e34);lv_obj_add_flag(stat_alerts[i],LV_OBJ_FLAG_HIDDEN);
+  stat_labels[i]=label(b,"",i*cell,24,cell,INK,&lv_font_montserrat_20);
+  bars[i]=lv_bar_create(b);lv_obj_set_pos(bars[i],i*cell+9,home_layout?48:51);lv_obj_set_size(bars[i],cell-18,3);
+  lv_obj_set_style_radius(bars[i],0,0);lv_obj_set_style_bg_color(bars[i],lv_color_hex(0xd0d9b8),0);lv_obj_set_style_bg_color(bars[i],lv_color_hex(colors[i]),LV_PART_INDICATOR);
+ }
+}
+
 void home(bool clock=false){
  btn("主菜单",186,40,94,30,Menu);
  time_label=label(lv_screen_active(),"",93,75,280,0xf8ffed,clock?&lv_font_montserrat_32:&lv_font_montserrat_28);
- date_label=label(lv_screen_active(),"",91,clock?109:104,284,0xf8ffed);
- if(clock)life_label=label(lv_screen_active(),"",105,136,256,0xf8ffed);
- auto*hit=box(lv_screen_active(),113,173,256,157,0,0,0);lv_obj_add_flag(hit,LV_OBJ_FLAG_CLICKABLE);
+ date_label=label(lv_screen_active(),"",clock?91:103,clock?109:104,clock?284:114,0xf8ffed);
+ if(!clock){home_stage_label=label(lv_screen_active(),"",217,104,62,0xf8ffed);readable_header(home_stage_label);home_weather_mark=ui_mark(lv_screen_active(),UiMark::Info,291,104,2,0xffe5a0,true);home_weather_label=label(lv_screen_active(),"",312,104,60,0xf8ffed);readable_header(home_weather_label);}
+ readable_header(time_label);readable_header(date_label);
+ if(clock){life_label=label(lv_screen_active(),"",105,136,256,0xf8ffed);readable_header(life_label);}
+ auto*hit=box(lv_screen_active(),113,173,256,157,0,0,0);pet_hit=hit;lv_obj_add_flag(hit,LV_OBJ_FLAG_CLICKABLE);
  lv_obj_add_event_cb(hit,action_cb,LV_EVENT_CLICKED,reinterpret_cast<void*>(static_cast<intptr_t>(Pet)));
  auto*needs=button(lv_screen_active(),"",clock?111:98,clock?307:350,clock?244:270,clock?28:30,NeedCare,0xf3f5d8);
  need_label=lv_obj_get_child(needs,0);
@@ -584,10 +644,10 @@ void pixel_leaf(lv_obj_t *parent){
  const char *rows[]={"000011110000","001111111100","011111111110","111111111111","011111111100","001111110000","000111000000"};
  for(int y=0;y<7;++y)for(int x=0;x<12;++x)if(rows[y][x]=='1')box(parent,17+x*4,7+y*4,4,4,y==3?0xc7dc64:(x+y)%3?0x6d9d49:0x97bd54);
 }
-// The game insects need to stand out against bright grass without changing
-// the quieter food artwork used by normal feeding and tongue-catch feedback.
+// Bright bodies and dark outlines keep the clues readable. Leave the spaces
+// between their pixels transparent in both the hunt and leaf-memory game.
 void game_insect_shape(lv_obj_t *target,ch::Item type){
- lv_obj_clean(target);box(target,0,0,23,17,0xfff6cf,2);
+ lv_obj_clean(target);
  constexpr uint32_t outline=0x182a32;
  if(type==ch::Item::Mealworm){
   for(int i=0;i<6;++i){const int y=5+(i%2);box(target,i*3,y,5,9,outline);box(target,i*3+1,y+1,3,6,i%2?0xffb719:0xffdf28);}
@@ -728,7 +788,7 @@ void forest_title(const char *text){btn("‹",91,52,35,35,Bag);label(lv_screen_a
 void forest_note_create(int y){
  forest_note=label(lv_screen_active(),"",113,y,240);
  lv_label_set_long_mode(forest_note,LV_LABEL_LONG_SCROLL_CIRCULAR);lv_obj_set_height(forest_note,22);
- if(!forest_storage_ok)set_label_text(forest_note,"森林记录不可用，原数据保留");
+ if(!forest_storage_ok)set_label_text(forest_note,forest_storage_message());
  else if(!forest.date_ready())set_label_text(forest_note,"先到设置中校准日期");
 }
 void wishes_page(){
@@ -783,6 +843,20 @@ void calendar_page(){
  forest_note_create(389);forest_bottom();forest_refresh();
 }
 void forest_refresh(){
+ if(!forest_storage_ok){
+  if(forest_note)set_label_text(forest_note,forest_storage_message());
+  for(int i=0;i<2;++i){
+   if(wish_goal[i])set_label_text(wish_goal[i],forest_uncertain()?"愿望结果待确认":"愿望记录不可用");
+   if(wish_status[i])set_label_text(wish_status[i],"重启后查看实际记录");
+   if(wish_actions[i])lv_obj_add_state(wish_actions[i],LV_STATE_DISABLED);
+   if(wish_skips[i])lv_obj_add_state(wish_skips[i],LV_STATE_DISABLED);
+  }
+  for(int i=0;i<4;++i)if(material_labels[i])set_label_text_fmt(material_labels[i],"%s · 待确认",ch_forest::material_name(static_cast<ch_forest::Material>(i)));
+  for(int i=0;i<3;++i){if(recipe_labels[i])set_label_text(recipe_labels[i],ch_forest::recipes[i].name);if(recipe_actions[i])lv_obj_add_state(recipe_actions[i],LV_STATE_DISABLED);}
+  if(forage_button){set_label_text(lv_obj_get_child(forage_button,0),forest_uncertain()?"采集结果待确认":"采集暂不可用");lv_obj_add_state(forage_button,LV_STATE_DISABLED);}
+  if(holiday_button){set_label_text(lv_obj_get_child(holiday_button,0),"礼物暂不可领取");lv_obj_add_state(holiday_button,LV_STATE_DISABLED);}
+  return;
+ }
  if(page==Page::Wishes){
   for(int i=0;i<2;++i){
    const auto &w=forest.state.wishes[i];
@@ -949,19 +1023,47 @@ void care(){
  daily_claim_label=lv_obj_get_child(btn("",129,274,208,33,ClaimDaily,GREEN),0);
  badge_label=label(lv_screen_active(),"",99,319,268);for(int i=0;i<3;++i){auto*b=box(lv_screen_active(),106+i*87,345,80,47,SOFT,9);badge_labels[i]=label(b,"",0,3,80);}bottom();
 }
-void about(){panel();title("关于");label(lv_screen_active(),"卷卷的小日子",106,126,254);label(lv_screen_active(),"一只卷尾变色龙的森林日常\n陪伴照顾 · 伸舌捕食\n幼年 · 少年 · 成年\n昼夜天气 · 像素场景",104,170,258);label(lv_screen_active(),"版本 0.4.7",104,300,258);bottom();}
+void about(){panel();title("关于");label(lv_screen_active(),"卷卷的小日子",106,126,254);label(lv_screen_active(),"一只卷尾变色龙的森林日常\n陪伴照顾 · 伸舌捕食\n幼年 · 少年 · 成年\n昼夜天气 · 像素场景",104,170,258);label(lv_screen_active(),"版本 0.5.3",104,300,258);bottom();}
 void weather(){weather_city_label=label(lv_screen_active(),hw.weather_city,131,51,204,0xf8ffed);info=label(lv_screen_active(),"",103,87,260,0xf8ffed,&lv_font_montserrat_32);date_label=label(lv_screen_active(),"",103,130,260,0xf8ffed);life_label=label(lv_screen_active(),"",105,163,256,0xf8ffed);btn("刷新",123,413,70,32,RefreshWeather);btn("首页",200,413,70,32,Home);btn("时钟",277,413,70,32,Clock);}
 void charging(){auto*r=box(lv_screen_active(),155,58,156,130,0xeff4d8,28,245);icon(r,2,69,13,3);info=label(r,"",10,48,136,GREEN,&lv_font_montserrat_32);date_label=label(r,"",8,91,140);bottom();}
-void scenes(){panel();title("自由换场景");for(int i=0;i<5;++i){char text[64];std::snprintf(text,sizeof(text),"%s%s",scene_names[i],model.state.scene==static_cast<ch::Scene>(i)?" · 当前":"");btn(text,113,109+i*45,240,37,SceneBase+i,model.state.scene==static_cast<ch::Scene>(i)?GREEN:SOFT);}label(lv_screen_active(),"手选后保持场景，可在设置开启昼夜",101,344,264);bottom();}
+void scenes(){
+ panel();title("自由换场景");
+ const int pages=(ch::kSceneCount+5)/6;scene_page=std::clamp(scene_page,0,pages-1);
+ char page_text[32];std::snprintf(page_text,sizeof(page_text),"%d / %d",scene_page+1,pages);label(lv_screen_active(),page_text,183,87,100,GREEN);
+ for(int slot=0;slot<6;++slot){
+  const int i=scene_page*6+slot;if(i>=ch::kSceneCount)break;
+  const bool selected=model.state.scene==static_cast<ch::Scene>(i);char text[80];
+  std::snprintf(text,sizeof(text),"%s%s",scene_names[i],selected?"\n已选":"");
+  btn(text,105+(slot%2)*134,116+(slot/2)*83,122,72,SceneBase+i,selected?GREEN:SOFT);
+ }
+ auto *previous=btn("上一页",126,364,98,32,ScenePrevious);auto *next=btn("下一页",242,364,98,32,SceneNext);
+ if(scene_page==0)lv_obj_add_state(previous,LV_STATE_DISABLED);
+ if(scene_page+1==pages)lv_obj_add_state(next,LV_STATE_DISABLED);
+ btn("森林生活",126,400,98,36,WorldHub);btn("首页",242,400,98,36,Home);
+}
 void network(){panel();title("网络与校时");info=label(lv_screen_active(),"",105,103,256);label(lv_screen_active(),"连接热点 Juanjuan-Setup\n密码 juanjuan\n打开 192.168.4.1\n设置 Wi-Fi、天气城市和时间",101,168,264);btn(hw.provisioning?"关闭设置热点":"打开设置热点",111,290,244,38,Provision,GREEN);btn("生活场景",129,344,100,33,Scenes);btn("设置",237,344,100,33,Settings);bottom();}
-void header_battery(){if(page==Page::Home||page==Page::Clock||page==Page::Menu||page==Page::Status)battery_label=label(lv_screen_active(),"",156,18,154,page==Page::Home||page==Page::Clock?0xf8ffed:INK);}
-void footer(){const bool home_layout=page==Page::Home;toast_obj=label(lv_screen_active(),"",home_layout?98:88,home_layout?350:page==Page::Game?333:307,home_layout?270:290);lv_obj_set_style_bg_color(toast_obj,lv_color_hex(0xf9f9e7),0);lv_obj_set_style_bg_opa(toast_obj,LV_OPA_COVER,0);lv_obj_set_style_radius(toast_obj,10,0);lv_obj_set_style_pad_all(toast_obj,7,0);if(home_layout||page==Page::Game){lv_obj_set_style_pad_top(toast_obj,home_layout?4:3,0);lv_obj_set_style_pad_bottom(toast_obj,home_layout?4:3,0);lv_label_set_long_mode(toast_obj,LV_LABEL_LONG_SCROLL_CIRCULAR);lv_obj_set_height(toast_obj,home_layout?32:28);}lv_obj_add_flag(toast_obj,LV_OBJ_FLAG_HIDDEN);cover=box(lv_screen_active(),0,0,466,466,0x425b67,0,245);label(cover,"短按侧键唤醒",117,218,232,0xe7f0db);lv_obj_add_flag(cover,LV_OBJ_FLAG_CLICKABLE);lv_obj_add_event_cb(cover,[](lv_event_t*){touch();},LV_EVENT_CLICKED,nullptr);if(!screen_dimmed)lv_obj_add_flag(cover,LV_OBJ_FLAG_HIDDEN);}
-void open(Page next){if(page==Page::Game&&next!=Page::Game){if(model.game_running()){model.end_game();save(true);}game_capture=game_finish_pending=game_return_home=false;game_session.finish();ball_dragging=false;}
+void battery_mark_cb(lv_event_t *event){
+ lv_area_t area;lv_obj_get_coords(static_cast<lv_obj_t *>(lv_event_get_current_target(event)),&area);auto *layer=lv_event_get_layer(event);
+ ui_mark_draw(layer,UiMark::Battery,area.x1,area.y1,2,lv_color_hex(0xfff6d6),true);
+ if(hw.battery_valid){const int rows=std::clamp(hw.battery_percent,0,100)*4/100;ui_rect(layer,area.x1+6,area.y1+11-rows*2,4,rows*2,lv_color_hex(hw.charging?0xf1cc55:hw.battery_percent<=20?0xef8691:0x8ed966));}
+ if(hw.charging)ui_mark_draw(layer,UiMark::Energy,area.x1+4,area.y1+4,1,lv_color_hex(0xffe47b));
+}
+void header_battery(){
+ if(page!=Page::Home&&page!=Page::Clock&&page!=Page::Menu&&page!=Page::Status)return;
+ const bool compact=page==Page::Home||page==Page::Clock;
+ battery_label=label(lv_screen_active(),"",compact?210:156,18,compact?64:154,compact?0xf8ffed:INK);
+ if(compact){readable_header(battery_label);battery_mark=box(lv_screen_active(),192,19,16,16,0,0,0);lv_obj_add_event_cb(battery_mark,battery_mark_cb,LV_EVENT_DRAW_MAIN_END,nullptr);}
+}
+
+void footer(){const bool home_layout=page==Page::Home;toast_obj=label(lv_screen_active(),"",home_layout?98:88,home_layout?350:page==Page::Game?333:307,home_layout?270:290);lv_obj_set_style_bg_color(toast_obj,lv_color_hex(0xf9f9e7),0);lv_obj_set_style_bg_opa(toast_obj,LV_OPA_COVER,0);lv_obj_set_style_radius(toast_obj,10,0);lv_obj_set_style_pad_all(toast_obj,7,0);lv_obj_set_style_pad_left(toast_obj,25,0);ui_feedback(toast_obj,true);if(home_layout||page==Page::Game){lv_obj_set_style_pad_top(toast_obj,home_layout?4:3,0);lv_obj_set_style_pad_bottom(toast_obj,home_layout?4:3,0);lv_label_set_long_mode(toast_obj,LV_LABEL_LONG_SCROLL_CIRCULAR);lv_obj_set_height(toast_obj,home_layout?32:28);}lv_obj_add_flag(toast_obj,LV_OBJ_FLAG_HIDDEN);cover=box(lv_screen_active(),0,0,466,466,0x425b67,0,245);label(cover,"短按侧键唤醒",117,218,232,0xe7f0db);lv_obj_add_flag(cover,LV_OBJ_FLAG_CLICKABLE);lv_obj_add_event_cb(cover,[](lv_event_t*){touch();},LV_EVENT_CLICKED,nullptr);if(!screen_dimmed)lv_obj_add_flag(cover,LV_OBJ_FLAG_HIDDEN);}
+#include "chameleon_world_view.inc"
+
+void open(Page next){if(next!=Page::Home)wild_cancel();if(page==Page::Game&&next!=Page::Game){if(model.game_running()){model.end_game();save(true);}game_capture=game_finish_pending=game_return_home=false;game_session.finish();ball_dragging=false;}
  if(page==Page::Audio&&next!=Page::Audio&&!alarm.ringing())ch_hw::cancel_alarm_sound();
  // A scene command has already changed model.state. Resolve it before
  // world_create chooses both its background and the pet's branch baseline.
  rendered_scene=ch::effective_scene(model.state,hw.time_valid?hw.hour:-1);
- reset_screen(next);switch(next){case Page::Home:home();break;case Page::Menu:menu();break;case Page::Status:status();break;case Page::Feed:feed();break;case Page::Game:game();break;case Page::Bag:bag();break;case Page::Clean:clean();break;case Page::Settings:settings();break;case Page::Catalogue:catalogue();break;case Page::About:about();break;case Page::Clock:home(true);break;case Page::Weather:weather();break;case Page::Charging:charging();break;case Page::Scenes:scenes();break;case Page::Network:network();break;case Page::Care:care();break;case Page::Growth:growth();break;case Page::GrowthMoment:growth_moment();break;case Page::Bond:bond();break;case Page::Anniversary:anniversary();break;case Page::Alarm:alarm_page();break;case Page::Audio:audio_page();break;case Page::Wishes:wishes_page();break;case Page::Workshop:workshop_page();break;case Page::Calendar:calendar_page();break;}header_battery();footer();
+ reset_screen(next);switch(next){case Page::Home:home();break;case Page::Menu:menu();break;case Page::Status:status();break;case Page::Feed:feed();break;case Page::Game:game();break;case Page::Bag:bag();break;case Page::Clean:clean();break;case Page::Settings:settings();break;case Page::Catalogue:catalogue();break;case Page::About:about();break;case Page::Clock:home(true);break;case Page::Weather:weather();break;case Page::Charging:charging();break;case Page::Scenes:scenes();break;case Page::Network:network();break;case Page::Care:care();break;case Page::Growth:growth();break;case Page::GrowthMoment:growth_moment();break;case Page::Bond:bond();break;case Page::Anniversary:anniversary();break;case Page::Alarm:alarm_page();break;case Page::Audio:audio_page();break;case Page::Wishes:wishes_page();break;case Page::Workshop:workshop_page();break;case Page::Calendar:calendar_page();break;case Page::WorldHub:case Page::WorldMap:case Page::WorldGarden:case Page::WorldPersonality:case Page::WorldNeighbors:case Page::WorldSkins:wild_page(next);break;}header_battery();footer();
  // The first frame needs the same tint, weather and sprite layout as the
  // timer's frames. A transparent initial shade exposed a bright flash until
  // the next 40 ms tick whenever a world page was rebuilt.
@@ -972,8 +1074,9 @@ void open(Page next){if(page==Page::Game&&next!=Page::Game){if(model.game_runnin
 void command(int cmd){
  if(screen_dimmed)return;
  if(alarm.ringing()&&cmd!=AlarmStop&&cmd!=AlarmSnooze)return;
+ if(wild_command(cmd))return;
  if(cmd==Forage||cmd==HolidayGift||(cmd>=CraftBase&&cmd<CraftBase+3)||(cmd>=WishActionBase&&cmd<WishActionBase+2)||(cmd>=SkipWishBase&&cmd<SkipWishBase+2)){
-  if(!forest_storage_ok){say("森林记录不可用，原数据保留");return;}
+  if(!forest_storage_ok){say(forest_storage_message());return;}
   const bool needs_date=cmd==Forage||cmd==HolidayGift||cmd>=WishActionBase;
   if(needs_date&&!forest.date_ready()){say("先到设置中校准日期");return;}
   const auto previous=forest.state;
@@ -981,18 +1084,18 @@ void command(int cmd){
    const int recipe=cmd-CraftBase;const bool made=forest.state.crafted_mask&(1u<<recipe);
    const bool changed=made?forest.equip(forest.state.equipped==recipe+1?-1:recipe):forest.craft(recipe);
    if(!changed){say("材料不足，先去林间采集");return;}
-   if(!forest_save(true)){forest.restore(previous);return;}
+   if(!forest_save(true))return;
    forest_refresh();say(made?(forest.state.equipped?"装饰已摆放":"装饰已收起"):"制作完成，已摆放到森林");return;
   }
   if(cmd>=SkipWishBase&&cmd<SkipWishBase+2){
-   if(forest.skip(cmd-SkipWishBase)){if(!forest_save(true)){forest.restore(previous);forest_refresh();return;}forest_refresh();say("今天先休息，不扣任何状态");}return;
+   if(forest.skip(cmd-SkipWishBase)){if(!forest_save(true))return;forest_refresh();say("今天先休息，不扣任何状态");}return;
   }
   if(cmd>=WishActionBase&&cmd<WishActionBase+2){
    const int index=cmd-WishActionBase;const auto wish=forest.state.wishes[index];
    if(wish.status==0){
     if(index==1&&forest.state.wishes[0].status<2)return;
     if(model.state.sleeping||model.state.sick||model.busy(now_ms())){say("先等它休息或当前互动结束");return;}
-    if(forest.issue()){if(!forest_save(true))forest.restore(previous);forest_refresh();}return;
+    if(forest.issue()){forest_save(true);forest_refresh();}return;
    }
    if(wish.status!=1)return;
    if(wish.kind==0)open(Page::Feed);
@@ -1004,14 +1107,14 @@ void command(int cmd){
    if(model.state.sleeping||model.state.sick||model.busy(now_ms())){say("先等它休息或当前互动结束");return;}
    const int material=forest.forage();
    if(material<0){say(forest.state.forage_used>=3?"今天已经采集三次，明天再来":"让森林休息一下，稍后再采集");return;}
-   if(!forest_save(true)){forest.restore(previous);return;}
+   if(!forest_save(true))return;
    char text[96];const unsigned found=forest.state.materials[material]-previous.materials[material];
    if(found)std::snprintf(text,sizeof(text),"找到%s ×%u",ch_forest::material_name(static_cast<ch_forest::Material>(material)),found);
    else std::snprintf(text,sizeof(text),"四季印记已记录，这种材料已满");
    forest_refresh();say(text);return;
   }
   if(cmd==HolidayGift&&forest.holiday_gift()){
-   if(!forest_save(true)){forest.restore(previous);return;}
+   if(!forest_save(true))return;
    forest_celebrate_until=now_ms()+6000;forest_refresh();say("节日快乐！四种材料已放进工坊");return;
   }
   return;
@@ -1019,7 +1122,7 @@ void command(int cmd){
  if(cmd>=FoodBase&&cmd<FoodBase+4){const auto item=static_cast<ch::Item>(cmd-FoodBase);if(model.feed_start(item,now_ms())){feed_visual_stage=static_cast<int>(model.stage());manual_until=0;open(Page::Home);bug_shape(model.feed_item());say("发现小虫，张嘴捕食！");save(true);}else if(model.state.inventory[static_cast<unsigned>(item)]<=0){char text[72];std::snprintf(text,sizeof(text),"没有%s了，去背包补充",ch::item_name(item));say(text);}else say(model.state.sleeping?"先叫醒卷卷":"已经吃饱，或正忙着");return;}
  if(cmd>=BuyBase&&cmd<BuyBase+ch::kItemCount){const auto item=static_cast<ch::Item>(cmd-BuyBase);if(model.buy(item)){save(true);open(Page::Bag);say("买到一份补给");}else say(model.state.inventory[static_cast<unsigned>(item)]>=99?"已有99份，不能继续购买":"金币不足，玩耍赚金币");return;}
  if(cmd>=UseBase&&cmd<UseBase+ch::kItemCount){const auto item=static_cast<ch::Item>(cmd-UseBase);if(ch::is_food(item)){command(FoodBase+cmd-UseBase);return;}if(item==ch::Item::Medicine){command(Treat);}else if(item==ch::Item::Soap)command(Wash);else command(Game);return;}
- if(cmd>=SceneBase&&cmd<SceneBase+5){if(model.feeding()||model.game_running()){say("先等当前活动结束");return;}model.select_scene(static_cast<ch::Scene>(cmd-SceneBase));model.reset_life(now_ms());manual_until=0;open(Page::Home);say("已手选场景，昼夜天气可重新开启");save(true);return;}
+ if(cmd>=SceneBase&&cmd<SceneBase+ch::kSceneCount){if(model.feeding()||model.game_running()){say("先等当前活动结束");return;}if(!ch_scene_background(static_cast<unsigned>(cmd-SceneBase))){say("场景暂时无法加载，请稍后再试");return;}model.select_scene(static_cast<ch::Scene>(cmd-SceneBase));model.reset_life(now_ms());living=ch::Life{};wild_visit();manual_until=0;open(Page::Home);say("已手选场景，昼夜天气可重新开启");save(true);return;}
  if(cmd>=MotionBase&&cmd<MotionBase+15){const auto p=static_cast<ch::Pose>(cmd-MotionBase);if(p==ch::Pose::Sleep){command(Sleep);return;}if(p==ch::Pose::Bath){command(Wash);return;}if(p==ch::Pose::Pet){command(Pet);return;}if(p==ch::Pose::Eat){command(Feed);return;}if(model.busy(now_ms())||model.state.sleeping){say("等当前动作结束再试");return;}if(p==ch::Pose::Walk&&!model.walk(now_ms()))return;if(p==ch::Pose::Dizzy)model.shake(now_ms());open(Page::Home);animate(p,p==ch::Pose::Walk?2600:1900);return;}
  if(cmd>=GameSelectBase&&cmd<GameSelectBase+4){
   const auto kind=static_cast<ch::games::Kind>(cmd-GameSelectBase);const uint64_t now=now_ms();sync_game_clock(now);
@@ -1037,7 +1140,7 @@ void command(int cmd){
   game_session.choose(cmd==HuntHit?0:cmd-GameOptionBase,now);game_observe_result(now);draw_pet(now);game_draw(now);return;
  }
  switch(cmd){
- case Home:open(Page::Home);break;case Menu:open(Page::Menu);break;case Status:open(Page::Status);break;case Feed:open(Page::Feed);break;case Game:open(Page::Game);break;case Bag:shop=false;open(Page::Bag);break;case Clean:open(Page::Clean);break;case Settings:open(Page::Settings);break;case Catalogue:open(Page::Catalogue);break;case About:open(Page::About);break;case Clock:open(Page::Clock);break;case Weather:open(Page::Weather);break;case Charging:open(Page::Charging);break;case Scenes:open(Page::Scenes);break;case Network:open(Page::Network);break;case Care:open(Page::Care);break;case Growth:open(Page::Growth);break;case Alarm:open(Page::Alarm);break;case Audio:open(Page::Audio);break;case Wishes:open(Page::Wishes);break;case Workshop:workshop_recipes=false;open(Page::Workshop);break;case Calendar:open(Page::Calendar);break;case Materials:case Recipes:workshop_recipes=cmd==Recipes;open(Page::Workshop);break;
+ case Home:open(Page::Home);break;case Menu:open(Page::Menu);break;case Status:open(Page::Status);break;case Feed:open(Page::Feed);break;case Game:open(Page::Game);break;case Bag:shop=false;open(Page::Bag);break;case Clean:open(Page::Clean);break;case Settings:open(Page::Settings);break;case Catalogue:open(Page::Catalogue);break;case About:open(Page::About);break;case Clock:open(Page::Clock);break;case Weather:open(Page::Weather);break;case Charging:open(Page::Charging);break;case Scenes:scene_page=0;open(Page::Scenes);break;case ScenePrevious:scene_page=std::max(0,scene_page-1);open(Page::Scenes);break;case SceneNext:scene_page=std::min((ch::kSceneCount-1)/6,scene_page+1);open(Page::Scenes);break;case Network:open(Page::Network);break;case Care:open(Page::Care);break;case Growth:open(Page::Growth);break;case Alarm:open(Page::Alarm);break;case Audio:open(Page::Audio);break;case Wishes:open(Page::Wishes);break;case Workshop:workshop_recipes=false;open(Page::Workshop);break;case Calendar:open(Page::Calendar);break;case Materials:case Recipes:workshop_recipes=cmd==Recipes;open(Page::Workshop);break;
  case EffectsDown:case EffectsUp:case AlarmVolumeDown:case AlarmVolumeUp:{
   int &level=(cmd==EffectsDown||cmd==EffectsUp)?effects_level:alarm_level;
   const int next=ch_audio::volume(level+((cmd==EffectsUp||cmd==AlarmVolumeUp)?5:-5));
@@ -1061,7 +1164,7 @@ void command(int cmd){
  case AlarmStop:alarm.stop(now_ms());alarm_close();alarm_message[0]=0;touch();break;
  case AlarmSnooze:if(alarm.snooze(now_ms())==ch_alarm::Event::Snoozed){alarm_close();touch();if(page==Page::Alarm)open(Page::Alarm);}break;
  case AlarmCancelSnooze:alarm.stop(now_ms());alarm_close();open(Page::Alarm);break;
- case Pet:if(model.pet(now_ms())){const auto previous=forest.state;bool complete=forest_storage_ok&&forest.pet(model.state.strokes);save(true);if(forest_storage_ok&&forest.dirty()&&!forest_save(true)){forest.restore(previous);complete=false;}animate(ch::Pose::Pet);open(Page::Home);say(complete?"愿望完成 · 收获森林材料":model.state.affinity>=80?"最喜欢你的摸摸啦":model.state.affinity>=50?"熟悉的小手，让我很安心":"摸摸卷卷的小脑袋");}else say("正在休息或忙着呢");break;
+ case Pet:if(model.pet(now_ms())){bool complete=forest_storage_ok&&forest.pet(model.state.strokes);save(true);if(forest_storage_ok&&forest.dirty()&&!forest_save(true))complete=false;wild_record_pet();animate(ch::Pose::Pet);open(Page::Home);say(complete?"愿望完成 · 收获森林材料":model.state.affinity>=80?"最喜欢你的摸摸啦":model.state.affinity>=50?"熟悉的小手，让我很安心":"摸摸卷卷的小脑袋");}else say("正在休息或忙着呢");break;
  case Sleep:{const bool was=model.state.sleeping;const bool ok=was?model.wake():model.sleep();if(ok){manual_until=0;open(Page::Home);if(was)animate(ch::Pose::Stretch);say(was?"睡醒啦，伸个懒腰":"晚安，卷卷");save(true);}else say("先等当前动作结束");break;}
  case Wash:
   if(model.clean(now_ms())){open(Page::Clean);animate(ch::Pose::Bath,2200);say("清清爽爽，洗澡完成");save(true);}
@@ -1091,7 +1194,7 @@ void command(int cmd){
   break;
  }
  case Shop:shop=true;open(Page::Bag);break;case Backpack:shop=false;open(Page::Bag);break;
- case AutoLife:model.state.auto_life=!model.state.auto_life;model.mark_dirty();save(true);open(Page::Settings);break;case AutoWorld:model.set_world_auto(!model.state.auto_world);save(true);open(Page::Settings);break;case Sound:model.state.sound=!model.state.sound;ch_hw::set_sound_enabled(model.state.sound,button_command_active&&!model.state.sound);model.mark_dirty();save(true);open(Page::Settings);break;case Idle:model.state.idle_minutes=model.state.idle_minutes?0:1;model.mark_dirty();save(true);open(Page::Settings);break;
+ case AutoLife:model.state.auto_life=!model.state.auto_life;model.reset_life(now_ms());living=ch::Life{};model.mark_dirty();save(true);open(Page::Settings);break;case AutoWorld:model.set_world_auto(!model.state.auto_world);save(true);open(Page::Settings);break;case Sound:model.state.sound=!model.state.sound;ch_hw::set_sound_enabled(model.state.sound,button_command_active&&!model.state.sound);model.mark_dirty();save(true);open(Page::Settings);break;case Idle:model.state.idle_minutes=model.state.idle_minutes?0:1;model.mark_dirty();save(true);open(Page::Settings);break;
  case ClearPoop:if(model.clear_poop(now_ms())){open(Page::Clean);say("便便清理完成，不消耗泡泡皂");save(true);}else say("现在没有便便要清理");break;
  case Treat:if(model.medicine(now_ms())){open(Page::Status);say("已用药，吃好休息好才能康复");save(true);}else say(model.state.treatment_ms?"康复中，请补充食物、清洁和睡眠":!model.state.sick?"健康时不需要药水":model.state.inventory[static_cast<int>(ch::Item::Medicine)]==0?"药水不足，可去背包补给商店":model.state.sleeping?"先叫醒卷卷服药，再让它休息":"先等捕食或游戏结束");break;
  case NeedCare:{const auto needs=model.needs();if(needs&ch::NeedMedicine)open(Page::Status);else if(needs&ch::NeedFood)open(Page::Feed);else if(needs&ch::NeedClean)open(Page::Clean);else if(needs&ch::NeedRest){if(model.state.sleeping)open(Page::Status);else command(Sleep);}else if(needs&ch::NeedCompany)command(Pet);else open(Page::Status);break;}
@@ -1103,7 +1206,7 @@ const char*weather_name(ch::Weather w){switch(w){case ch::Weather::Clear:return 
 void encounter_draw(uint64_t now){
  if(page!=Page::Home||!encounter_button)return;
  const auto weather=world_weather();const int hour=hw.time_valid?hw.hour:-1;
- const auto available=[&](int kind){return !screen_dimmed&&model.encounter_available(static_cast<ch::Encounter>(kind),hour,weather,now,now<manual_until||game_capture_active(now));};
+ const auto available=[&](int kind){return !screen_dimmed&&model.encounter_available(static_cast<ch::Encounter>(kind),hour,weather,now,now<manual_until||game_capture_active(now)||wild_model.active());};
  if(active_encounter>=0){
   if(now>=encounter_expires||!available(active_encounter)){active_encounter=-1;lv_obj_add_flag(encounter_button,LV_OBJ_FLAG_HIDDEN);}
   else return;
@@ -1120,11 +1223,12 @@ void encounter_draw(uint64_t now){
  const uint32_t colors[4]={0,active_encounter==0?0x79b7ceu:active_encounter==1?0xef6f8bu:0x709959u,active_encounter==1?0xefbc47u:0xefdf79u,active_encounter==1?0x78bc72u:0xc4eb88u};
  int x=0,y=0;for(const char *pixel=pattern;*pixel;++pixel){if(*pixel=='/'){x=0;++y;continue;}const int value=*pixel-'0';if(value)box(encounter_button,7+x*3,5+y*3,3,3,colors[value]);++x;}
  lv_obj_remove_flag(encounter_button,LV_OBJ_FLAG_HIDDEN);
+ wild_hide_gate();
 }
 void forest_attention(uint64_t now){
  if(!wish_button)return;
- const bool visible=forest_storage_ok&&forest.date_ready()&&forest.active_wish()>=0&&active_encounter<0&&!screen_dimmed&&!alarm.ringing()&&!model.state.sleeping&&!model.state.sick&&!model.busy(now)&&!game_capture_active(now)&&now>=manual_until;
- if(visible){if(lv_obj_has_flag(wish_button,LV_OBJ_FLAG_HIDDEN))lv_obj_remove_flag(wish_button,LV_OBJ_FLAG_HIDDEN);}
+ const bool visible=forest_storage_ok&&forest.date_ready()&&forest.active_wish()>=0&&active_encounter<0&&!screen_dimmed&&!alarm.ringing()&&!model.state.sleeping&&!model.state.sick&&!model.busy(now)&&!game_capture_active(now)&&now>=manual_until&&!wild_model.active();
+ if(visible){if(lv_obj_has_flag(wish_button,LV_OBJ_FLAG_HIDDEN))lv_obj_remove_flag(wish_button,LV_OBJ_FLAG_HIDDEN);wild_hide_gate();}
  else if(!lv_obj_has_flag(wish_button,LV_OBJ_FLAG_HIDDEN))lv_obj_add_flag(wish_button,LV_OBJ_FLAG_HIDDEN);
 }
 void forest_visible(lv_obj_t *object,bool visible){
@@ -1133,7 +1237,7 @@ void forest_visible(lv_obj_t *object,bool visible){
 }
 void forest_move(lv_obj_t *object,int x,int y){if(lv_obj_get_x(object)!=x||lv_obj_get_y(object)!=y)lv_obj_set_pos(object,x,y);}
 void forest_draw(uint64_t now,ch::Weather weather){
- const bool perch=rendered_scene==ch::Scene::Forest||rendered_scene==ch::Scene::Night;
+ const bool perch=ch::is_branch(rendered_scene);
  forest_move(forest_decoration[1],339,perch?273:307);
  for(int i=0;i<3;++i)forest_visible(forest_decoration[i],forest_storage_ok&&forest.state.equipped==i+1);
  const bool season_enabled=forest_storage_ok&&forest.date_ready()&&model.state.auto_world&&(weather==ch::Weather::Unknown||weather==ch::Weather::Clear||weather==ch::Weather::Cloudy);
@@ -1161,7 +1265,7 @@ void background_style(lv_obj_t *obj,uint32_t color,lv_opa_t opacity){
  if(!lv_color_eq(lv_obj_get_style_bg_color(obj,LV_PART_MAIN),value))lv_obj_set_style_bg_color(obj,value,0);
  if(lv_obj_get_style_bg_opa(obj,LV_PART_MAIN)!=opacity)lv_obj_set_style_bg_opa(obj,opacity,0);
 }
-void environment_draw(uint64_t now,ch::Weather weather){const bool night=rendered_scene==ch::Scene::Night||rendered_scene==ch::Scene::MeadowNight;uint32_t tint=0x294f68;int opacity=0;if(model.state.auto_world&&hw.time_valid){auto phase=ch::phase_for_hour(hw.hour);if(phase==ch::Phase::Dusk){tint=0xe4ae6c;opacity=27;}if(phase==ch::Phase::Night&&!night)opacity=105;if(phase==ch::Phase::Dawn){tint=0xd0e4dc;opacity=27;}}if(weather==ch::Weather::Cloudy)opacity+=20;if(weather==ch::Weather::Rain)opacity+=30;if(weather==ch::Weather::Storm)opacity+=58;background_style(shade,tint,std::min(160,opacity));for(int i=0;i<18;++i){auto*p=particles[i];if(weather==ch::Weather::Rain||weather==ch::Weather::Storm){lv_obj_set_size(p,2,weather==ch::Weather::Storm?11:7);lv_obj_set_pos(p,(i*83+static_cast<int>(now/70))%466,(i*71+static_cast<int>(now/(weather==ch::Weather::Storm?5:8)))%466);background_style(p,0xb7dae3,155);}else if(weather==ch::Weather::Snow){lv_obj_set_size(p,4,4);lv_obj_set_pos(p,(i*79+static_cast<int>(now/200))%466,(i*53+static_cast<int>(now/35))%466);background_style(p,0xf3f4e4,210);}else if(weather==ch::Weather::Fog){lv_obj_set_size(p,92,6);lv_obj_set_pos(p,(i*117+static_cast<int>(now/210))%466,154+(i%6)*31);background_style(p,0xd5e4d7,36);}else if(night){lv_obj_set_size(p,2,2);lv_obj_set_pos(p,(i*101+static_cast<int>(now/550))%466,194+(i*27)%176);background_style(p,0xe6eab0,i%2?130:75);}else if(lv_obj_get_style_bg_opa(p,LV_PART_MAIN)!=0)lv_obj_set_style_bg_opa(p,0,0);}}
+void environment_draw(uint64_t now,ch::Weather weather){const bool night=ch::is_night_scene(rendered_scene);uint32_t tint=0x294f68;int opacity=0;if(model.state.auto_world&&hw.time_valid){auto phase=ch::phase_for_hour(hw.hour);if(phase==ch::Phase::Dusk){tint=0xe4ae6c;opacity=27;}if(phase==ch::Phase::Night&&!night)opacity=105;if(phase==ch::Phase::Dawn){tint=0xd0e4dc;opacity=27;}}if(weather==ch::Weather::Cloudy)opacity+=20;if(weather==ch::Weather::Rain)opacity+=30;if(weather==ch::Weather::Storm)opacity+=58;background_style(shade,tint,std::min(160,opacity));for(int i=0;i<18;++i){auto*p=particles[i];if(weather==ch::Weather::Rain||weather==ch::Weather::Storm){lv_obj_set_size(p,2,weather==ch::Weather::Storm?11:7);lv_obj_set_pos(p,(i*83+static_cast<int>(now/70))%466,(i*71+static_cast<int>(now/(weather==ch::Weather::Storm?5:8)))%466);background_style(p,0xb7dae3,155);}else if(weather==ch::Weather::Snow){lv_obj_set_size(p,4,4);lv_obj_set_pos(p,(i*79+static_cast<int>(now/200))%466,(i*53+static_cast<int>(now/35))%466);background_style(p,0xf3f4e4,210);}else if(weather==ch::Weather::Fog){lv_obj_set_size(p,92,6);lv_obj_set_pos(p,(i*117+static_cast<int>(now/210))%466,154+(i%6)*31);background_style(p,0xd5e4d7,36);}else if(night){lv_obj_set_size(p,2,2);lv_obj_set_pos(p,(i*101+static_cast<int>(now/550))%466,194+(i*27)%176);background_style(p,0xe6eab0,i%2?130:75);}else if(lv_obj_get_style_bg_opa(p,LV_PART_MAIN)!=0)lv_obj_set_style_bg_opa(p,0,0);}}
 int dropping_foot_baseline(){
  const auto *alpha=ch_poop->data+static_cast<size_t>(ch_poop->header.stride)*ch_poop->header.h;
  const int stride=ch_poop->header.stride/2;
@@ -1169,7 +1273,7 @@ int dropping_foot_baseline(){
  return ch_poop->header.h;
 }
 void place_dropping(int index){
- // The two branch backgrounds have different moss / wood contours. Register
+ // The original branch backgrounds have different moss / wood contours. Register
  // the actual opaque foot with each local surface, away from the grown feet.
  if(rendered_scene==ch::Scene::Forest||rendered_scene==ch::Scene::Night){
   const int branch_x[3]={84,330,358};
@@ -1177,6 +1281,10 @@ void place_dropping(int index){
   const auto *surface=rendered_scene==ch::Scene::Forest?day_surface:night_surface;
   static const int foot=dropping_foot_baseline();
   lv_obj_set_pos(droppings[index],branch_x[index],surface[index]-foot);
+ }else if(ch::is_branch(rendered_scene)){
+  const int branch_x[3]={84,330,358};
+  static const int foot=dropping_foot_baseline();
+  lv_obj_set_pos(droppings[index],branch_x[index],ch::scene_baseline(rendered_scene)-foot);
  }else{
   const int ground_x[3]={104,289,323};lv_obj_set_pos(droppings[index],ground_x[index],316);
  }
@@ -1216,18 +1324,26 @@ void draw_pet(uint64_t now){
  else if(now<manual_until){pose=manual_pose;start=manual_start;duration=manual_until-manual_start;finite=true;}
  else if(model.reaction_until()>now){pose=model.reaction_pose();start=model.reaction_until()>1600?model.reaction_until()-1600:0;duration=1600;finite=true;}
  else if(model.state.sick)pose=ch::Pose::Sick;else if(model.starving()||model.state.mood<35)pose=ch::Pose::Angry;
+ else if(wild_actor_pose(pose,start,duration,finite,now)){}
  else if(living.has_action){pose=living.pose;start=living.start;duration=living.duration;finite=pose!=ch::Pose::Grip&&pose!=ch::Pose::Shelter;}
  else if(now%6900>=6500){pose=ch::Pose::Blink;start=now-now%6900+6500;duration=400;finite=true;}
  const int stage=game_catching?game_capture_stage:model.feeding()&&feed_visual_stage>=0?feed_visual_stage:static_cast<int>(model.stage());const auto &resources=ch_stages[stage];
  if(!resources.animations[static_cast<int>(pose)].count)pose=ch::Pose::Idle;
  const auto &a=resources.animations[static_cast<int>(pose)];float progress=duration?std::clamp(static_cast<float>(now-start)/duration,0.f,.999f):0;const int index=a.loop?static_cast<int>((now-start)*a.fps/1000%a.count):finite?std::min(a.count-1,static_cast<int>(progress*a.count)):0;
  const bool small=page==Page::Clock||page==Page::Weather||page==Page::Charging;
- const int size=small?resources.widget_size:resources.pet_size;
+ // Keep one constant, aspect-preserving size throughout home interactions.
+ // The center lane leaves the side controls clear while the source walk
+ // poses and mirrored frames move the pet around its habitat.
+ const bool roaming_home=page==Page::Home&&(model.state.auto_life||wild_model.active());
+ const int size=roaming_home?static_cast<int>(std::lround(resources.pet_size*.8)):small?resources.widget_size:resources.pet_size;
  // The celebration uses a centered adult and its own baseline. Even the
  // complete 265px happy-frame box stays inside the round display.
  const bool celebration=page==Page::Anniversary;
- const int base=celebration?296:rendered_scene==ch::Scene::Forest?280:rendered_scene==ch::Scene::Night?296:315;
- const int x=static_cast<int>(std::round((233-size*.5+(pose==ch::Pose::Sleep||celebration?0:living.x))/2)*2),y=static_cast<int>(std::round(base-size*a.foot_y[pose==ch::Pose::Sleep?0:index]));
+ const int base=celebration?296:ch::scene_baseline(rendered_scene);
+ const float offset=roaming_home?wild_offset(std::clamp(living.x,-(302-size)*.5f,(302-size)*.5f),size,now):0;
+ const int x=static_cast<int>(std::round((233-size*.5+offset)/2)*2),y=static_cast<int>(std::round(base-size*a.foot_y[pose==ch::Pose::Sleep?0:index]));
+ const bool world_left=wild_model.event().kind==ch_world::Activity::TailChase&&std::cos((now-wild_model.event().start)*.0048)<0;
+ const bool facing_left=roaming_home&&(wild_model.active()?world_left:living.facing_left)&&pose!=ch::Pose::Sleep&&pose!=ch::Pose::Sick&&!catching&&now>=manual_until&&!model.busy(now);
  if(page==Page::Home&&date_label){
   // The full-size adult leaf reaches the clock strip on the daytime branch.
   // Keep time readable with a shorter line for the whole shelter action;
@@ -1239,18 +1355,25 @@ void draw_pet(uint64_t now){
   // visible without shrinking the art or moving its feet off the branch.
   const bool teen_raised=stage==CH_STAGE_TEEN&&base==280&&(pose==ch::Pose::Happy||pose==ch::Pose::Dizzy||pose==ch::Pose::Angry||pose==ch::Pose::Pet||pose==ch::Pose::Shelter);
   const bool adult_raised=stage==CH_STAGE_ADULT&&((base==280&&pose!=ch::Pose::Idle&&pose!=ch::Pose::Sleep&&pose!=ch::Pose::Walk&&pose!=ch::Pose::Stretch)||(base==296&&(pose==ch::Pose::Happy||pose==ch::Pose::Shelter)));
-  if(teen_raised||adult_raised)lv_obj_add_flag(date_label,LV_OBJ_FLAG_HIDDEN);else lv_obj_remove_flag(date_label,LV_OBJ_FLAG_HIDDEN);
+  for(auto *subtitle:{date_label,home_stage_label,home_weather_label,home_weather_mark})if(subtitle){if(teen_raised||adult_raised)lv_obj_add_flag(subtitle,LV_OBJ_FLAG_HIDDEN);else lv_obj_remove_flag(subtitle,LV_OBJ_FLAG_HIDDEN);}
  }
- const auto tone=pose==ch::Pose::Sleep?ch_mood::Tone::Original:ch_mood::choose(model.state);
- if(current_stage!=stage||current_pose!=pose||current_frame!=index||current_tone!=tone){lv_image_set_src(face,ch_mood::frame(a.frames[index],tone,stage));current_stage=stage;current_pose=pose;current_frame=index;current_tone=tone;}lv_image_set_scale(face,size*2);lv_obj_set_pos(face,x,y);
+ const auto tone=pose==ch::Pose::Sleep?ch_mood::Tone::Original:wild_tone(ch_mood::choose(model.state));
+ const uint8_t pattern=stage==CH_STAGE_ADULT&&pose!=ch::Pose::Sleep&&wild_storage_ok?wild_model.state.skin:0;
+ if(current_stage!=stage||current_pose!=pose||current_frame!=index||current_tone!=tone||current_facing_left!=facing_left||current_pattern!=pattern){lv_image_set_src(face,ch_mood::frame(a.frames[index],tone,stage,facing_left,pattern));current_stage=stage;current_pose=pose;current_frame=index;current_tone=tone;current_facing_left=facing_left;current_pattern=pattern;}lv_image_set_scale(face,size*2);lv_obj_set_pos(face,x,y);
+ const lv_opa_t pet_opacity=wild_model.event().kind==ch_world::Activity::Hide?180:255;
+ if(lv_obj_get_style_opa(face,LV_PART_MAIN)!=pet_opacity)lv_obj_set_style_opa(face,pet_opacity,0);
  lv_obj_remove_flag(face,LV_OBJ_FLAG_HIDDEN);
+ if(pet_hit&&roaming_home){
+  const int top=std::max(128,y),bottom=std::min(330,y+size);
+  lv_obj_set_pos(pet_hit,x,top);lv_obj_set_size(pet_hit,size,std::max(1,bottom-top));
+ }
  if(pose==ch::Pose::Pet&&(page==Page::Home))pet_heart_draw(a.frames[index],x,y,size,now);
  else if(pose==ch::Pose::Happy&&page==Page::Game&&model.state.affinity>=80)pet_heart_draw(a.frames[index],x,y,size,now);
  else if(pet_heart)lv_obj_add_flag(pet_heart,LV_OBJ_FLAG_HIDDEN);
  // Breathing comes only from the gentle source frames. A fixed baseline and
  // constant scale prevent anchor corrections from rocking the sleeping pet.
  for(int i=0;i<4;++i){
-  if(pose==ch::Pose::Sleep){const int drift=static_cast<int>((now/700+i)%3);lv_obj_set_pos(sleep_marks[i],x+static_cast<int>(size*.80)+i*18,base-static_cast<int>(size*.46)-i*11-drift);lv_obj_set_style_opa(sleep_marks[i],i==2?155:230,0);lv_obj_remove_flag(sleep_marks[i],LV_OBJ_FLAG_HIDDEN);}
+  if(pose==ch::Pose::Sleep){const int drift=static_cast<int>((now/700+i)%3);const int first_x=roaming_home?std::min(302,x+static_cast<int>(size*.80)):x+static_cast<int>(size*.80);lv_obj_set_pos(sleep_marks[i],first_x+i*18,base-static_cast<int>(size*.46)-i*11-drift);lv_obj_set_style_opa(sleep_marks[i],i==2?155:230,0);lv_obj_remove_flag(sleep_marks[i],LV_OBJ_FLAG_HIDDEN);}
   else lv_obj_add_flag(sleep_marks[i],LV_OBJ_FLAG_HIDDEN);
  }
  for(int i=0;i<3;++i){
@@ -1271,6 +1394,7 @@ void draw_pet(uint64_t now){
   if(mx>=0&&my>=0&&extension>0){static lv_point_precise_t points[2];points[0]={static_cast<lv_value_precise_t>(std::lround(mouth_x)),static_cast<lv_value_precise_t>(std::lround(mouth_y))};points[1]={static_cast<lv_value_precise_t>(std::lround(mouth_x+(target_x-mouth_x)*extension)),static_cast<lv_value_precise_t>(std::lround(mouth_y+(target_y-mouth_y)*extension))};lv_line_set_points(tongue,points,2);lv_obj_remove_flag(tongue,LV_OBJ_FLAG_HIDDEN);}
   if(p<.60f){const float bx=p<.43f?target_x:mouth_x+(target_x-mouth_x)*extension,by=p<.43f?target_y:mouth_y+(target_y-mouth_y)*extension;lv_obj_set_pos(bug,static_cast<int>(bx)-11,static_cast<int>(by)-8);lv_obj_remove_flag(bug,LV_OBJ_FLAG_HIDDEN);}
  }
+ wild_overlay(now,x,y,size,a,index);
 }
 const char *need_summary(){
  const auto needs=model.needs();
@@ -1283,15 +1407,28 @@ const char *need_summary(){
  return "今天也在好好生活";
 }
 void refresh(){
- if(battery_label){if(hw.battery_valid)set_label_text_fmt(battery_label,hw.charging?"充电 %d%%":"电量 %d%%",hw.battery_percent);else set_label_text(battery_label,"电量未知");}
+ if(battery_label){const bool compact=page==Page::Home||page==Page::Clock;if(hw.battery_valid)set_label_text_fmt(battery_label,compact?"%d%%":hw.charging?"充电 %d%%":"电量 %d%%",hw.battery_percent);else set_label_text(battery_label,compact?"--%":"电量未知");
+  static int previous_battery=-2;const int status=hw.battery_valid?hw.battery_percent+(hw.charging?200:0):-1;if(battery_mark&&status!=previous_battery)lv_obj_invalidate(battery_mark);previous_battery=status;}
  const int values[]={model.state.health,model.state.fullness,model.state.energy,model.state.mood,model.state.cleanliness};
- for(int i=0;i<5;++i){if(stat_labels[i])set_label_text_fmt(stat_labels[i],page==Page::Status?"%d/100":"%d",values[i]);if(bars[i])lv_bar_set_value(bars[i],values[i],LV_ANIM_OFF);}
+ const uint8_t flags[]={ch::NeedMedicine,ch::NeedFood,ch::NeedRest,ch::NeedCompany};const char *alerts[]={"弱","饿","困","闷"};
+ for(int i=0;i<5;++i){
+  if(stat_labels[i])set_label_text_fmt(stat_labels[i],page==Page::Status?"%d/100":"%d",values[i]);
+  if(bars[i])lv_bar_set_value(bars[i],values[i],LV_ANIM_OFF);
+  if(i<4&&stat_alerts[i]){const bool alert=(model.needs()&flags[i])||(i==0&&model.state.health<40);set_label_text(stat_alerts[i],alerts[i]);
+   const bool hidden=lv_obj_has_flag(stat_alerts[i],LV_OBJ_FLAG_HIDDEN);if(alert&&hidden)lv_obj_remove_flag(stat_alerts[i],LV_OBJ_FLAG_HIDDEN);else if(!alert&&!hidden)lv_obj_add_flag(stat_alerts[i],LV_OBJ_FLAG_HIDDEN);
+   const int cell=page==Page::Home?61:74,x=i*cell+(alert?9:(cell-23)/2);if(lv_obj_get_x(stat_icons[i])!=x)lv_obj_set_x(stat_icons[i],x);
+   const auto ink=lv_color_hex(alert?0x913e34:INK);if(!lv_color_eq(lv_obj_get_style_text_color(stat_labels[i],LV_PART_MAIN),ink))lv_obj_set_style_text_color(stat_labels[i],ink,0);
+  }
+ }
  if(time_label){if(hw.time_valid)set_label_text_fmt(time_label,"%02d:%02d",hw.hour,hw.minute);else set_label_text(time_label,"--:--");}
- if(date_label&&page==Page::Home){const auto *stage=ch_stages[static_cast<int>(model.stage())].label;if(hw.time_valid)set_label_text_fmt(date_label,"%d月%d日 · %s · %s",hw.month,hw.day,stage,weather_name(world_weather()));else set_label_text_fmt(date_label,"未校时 · %s · %s",stage,weather_name(world_weather()));}
+ if(date_label&&page==Page::Home){if(hw.time_valid)set_label_text_fmt(date_label,"%d月%d日",hw.month,hw.day);else set_label_text(date_label,"未校时");set_label_text(home_stage_label,ch_stages[static_cast<int>(model.stage())].label);
+  const auto weather=world_weather();set_label_text(home_weather_label,weather==ch::Weather::Unknown?"待更新":weather_name(weather));
+  const int kind=static_cast<int>(weather);if(home_weather_mark&&home_weather_kind!=kind){lv_obj_remove_event_cb(home_weather_mark,ui_mark_cb);const auto mark=weather==ch::Weather::Clear?UiMark::Sun:weather==ch::Weather::Cloudy||weather==ch::Weather::Fog?UiMark::Cloud:weather==ch::Weather::Rain||weather==ch::Weather::Storm?UiMark::Rain:weather==ch::Weather::Snow?UiMark::Pattern:UiMark::Info;lv_obj_add_event_cb(home_weather_mark,ui_mark_cb,LV_EVENT_DRAW_MAIN_END,reinterpret_cast<void *>(static_cast<uintptr_t>(static_cast<unsigned>(mark)|(2<<8)|0x1000)));lv_obj_invalidate(home_weather_mark);home_weather_kind=kind;}
+ }
  else if(date_label&&page==Page::Clock){if(hw.time_valid)set_label_text_fmt(date_label,"%d月%d日",hw.month,hw.day);else set_label_text(date_label,"网络与校时中设置时间");}
  if(life_label&&(page==Page::Home||page==Page::Clock))set_label_text_fmt(life_label,"%s · %s · %s",ch_stages[static_cast<int>(model.stage())].label,model.state.sleeping?"休息中":pose_names[static_cast<int>(current_pose)],weather_name(world_weather()));
  if(sleep_label)set_label_text(sleep_label,model.state.sleeping?"叫醒":"睡觉");
- if(need_label)set_label_text(need_label,need_summary());
+ if(need_label)set_label_text(need_label,page==Page::Home&&wild_gate&&lv_obj_is_visible(wild_gate)?"照顾状态":need_summary());
  if(page==Page::Bond){
   if(bond_bar)lv_bar_set_value(bond_bar,model.state.affinity,LV_ANIM_OFF);
   for(int i=0;i<2;++i)if(anniversary_cards[i])set_label_text_fmt(anniversary_cards[i],"%d天纪念\n%s",i?30:21,model.state.anniversary_claimed&(1<<i)?"已庆祝":"未到期");
@@ -1304,6 +1441,7 @@ void refresh(){
   if(badge_label)set_label_text_fmt(badge_label,"累计照顾 %lu 次",static_cast<unsigned long>(model.state.care_total));
   const int milestones[]={10,50,100};for(int i=0;i<3;++i)if(badge_labels[i]){set_label_text_fmt(badge_labels[i],"%d次\n%s",milestones[i],badges&(1<<i)?"已获":"未获");lv_obj_set_style_text_color(badge_labels[i],lv_color_hex(badges&(1<<i)?GREEN:INK),0);}
  }
+ if(wild_page_active()){wild_refresh();return;}
  if(forest_page()){forest_refresh();return;}
  if(page==Page::Alarm){alarm_refresh();return;}
  if(!info)return;
@@ -1336,9 +1474,9 @@ void refresh(){
  }
 }
 void screen_off(){
- screen_dimmed=true;ambient_dimmed=false;ball_dragging=false;ch_hw::set_brightness(0);
+ wild_cancel();screen_dimmed=true;ambient_dimmed=false;ball_dragging=false;ch_hw::set_brightness(0);
  if(cover)lv_obj_remove_flag(cover,LV_OBJ_FLAG_HIDDEN);
- save(true);if(forest.dirty()||forest.state.forage_wait_ms||forest.state.active_ms)forest_save(true);
+ save(true);wild_save(true);if(forest.dirty()||forest.state.forage_wait_ms||forest.state.active_ms)forest_save(true);
  if(ui_timer){lv_timer_set_period(ui_timer,kUiStandbyMs);lv_timer_reset(ui_timer);}
  chameleon_display_set_screen_off(true);
 }
@@ -1364,7 +1502,7 @@ void tick(lv_timer_t*){
  model.sync_day(real_day);if(forest_storage_ok)forest.sync_date(real_day);model.tick(elapsed);
  const bool grew=model.stage()!=previous_stage;
  if(grew){growth_from=static_cast<int>(previous_stage);growth_to=static_cast<int>(model.stage());growth_pending=true;save(true);}
- if(was_feed&&model.feed_finish(now)){feed_visual_stage=-1;sound(ch_hw::Sound::Feed);manual_until=0;const auto previous=forest.state;bool complete=forest_storage_ok&&forest.food(model.state.meals,static_cast<uint8_t>(model.feed_item()));save(true);if(forest_storage_ok&&forest.dirty()&&!forest_save(true)){forest.restore(previous);complete=false;}say(complete?"愿望完成 · 收获森林材料":"捉到了，吃得很满足");}
+ if(was_feed&&model.feed_finish(now)){feed_visual_stage=-1;sound(ch_hw::Sound::Feed);manual_until=0;bool complete=forest_storage_ok&&forest.food(model.state.meals,static_cast<uint8_t>(model.feed_item()));save(true);if(forest_storage_ok&&forest.dirty()&&!forest_save(true))complete=false;wild_record_food(static_cast<uint8_t>(model.feed_item()));say(complete?"愿望完成 · 收获森林材料":"捉到了，吃得很满足");}
  if(was_game&&!model.game_running()){forest_game_finish(now);game_session.finish();ball_dragging=false;game_finish_pending=true;save(true);}
  if(page==Page::Game&&model.game_running()){
   game_session.tick(now);game_observe_result(now);
@@ -1384,9 +1522,10 @@ void tick(lv_timer_t*){
   if(model.complete_anniversary(memorial)){anniversary_day=memorial;save(true);touch();open(Page::Anniversary);}
  }
  const auto next_scene=ch::effective_scene(model.state,hw.time_valid?hw.hour:-1);
- if(next_scene!=rendered_scene){rendered_scene=next_scene;lv_image_set_src(background,ch_backgrounds[static_cast<int>(rendered_scene)]);}
- const bool active=!alarm.ringing()&&!screen_dimmed&&(page==Page::Home||page==Page::Clock||page==Page::Weather);
- living=model.life_step(now,hw.time_valid?hw.hour:-1,world_weather(),0,rendered_scene,active,last_input,now<manual_until);
+ if(next_scene!=rendered_scene){if(const auto *image=ch_scene_background(static_cast<unsigned>(next_scene))){rendered_scene=next_scene;lv_image_set_src(background,image);lv_obj_invalidate(background);}}
+ wild_tick(elapsed,now);
+ const bool active=!alarm.ringing()&&!screen_dimmed&&page==Page::Home;
+ living=model.life_step(now,hw.time_valid?hw.hour:-1,world_weather(),0,rendered_scene,active,last_input,now<manual_until||wild_model.active());
  if(!screen_dimmed){
   if(!lv_obj_has_flag(world,LV_OBJ_FLAG_HIDDEN)){environment_draw(now,world_weather());forest_draw(now,world_weather());draw_pet(now);}
   else if(page==Page::GrowthMoment)draw_pet(now);
@@ -1407,7 +1546,7 @@ void tick(lv_timer_t*){
  if(!alarm.ringing()&&model.state.idle_minutes>0&&input_idle_ms(now)>static_cast<uint64_t>(model.state.idle_minutes)*60000&&!model.feeding()&&!model.game_running()&&!game_capture_active(now)&&page!=Page::GrowthMoment&&page!=Page::Anniversary&&!screen_dimmed)screen_off();
  idle_brightness(now);
  ch_hw::apply_display_requests();
- save();forest_save();
+ save();forest_save();wild_save();
  // LVGL invalidation/scroll creation may resume its timers during a model
  // step (for example at a day/night boundary). Keep rendering asleep.
  if(screen_dimmed)chameleon_display_set_screen_off(true);
@@ -1436,7 +1575,7 @@ void chameleon_ui_process_key_events(){
 void chameleon_ui_start(bool storage_ready){
  alarm_close();ui_timer=nullptr;
  game_capture=game_finish_pending=game_return_home=growth_pending=false;game_capture_start=growth_shown_at=0;feed_visual_stage=-1;manual_until=0;anniversary_day=0;game_session.finish();game_seen_hits=game_seen_misses=0;ball_dragging=false;next_encounter_scan=now_ms()+30000;
- button_command_active=false;forest_game_recorded=true;forest_game_wish_done=false;forest_game_started=0;
+ button_command_active=false;forest_game_recorded=true;forest_game_wish_done=false;forest_game_started=0;living=ch::Life{};
  bind_touch_activity();
- screen_dimmed=ambient_dimmed=false;model.reset();load(storage_ready);alarm_load(storage_ready);audio_load(storage_ready);forest_load(storage_ready);ch_hw::set_sound_enabled(model.state.sound);model.set_seed(esp_random());last_tick=last_input=now_ms();model.reset_life(last_tick);hw=ch_hw::snapshot();seen_pwr=hw.pwr_presses;seen_boot=hw.boot_presses;forest.sync_date(hw.time_valid?static_cast<uint32_t>(hw.year*10000+hw.month*100+hw.day):0);model.sync_day(hw.time_valid?static_cast<uint32_t>(hw.year*10000+hw.month*100+hw.day):0);previous_needs=model.needs();rendered_scene=ch::effective_scene(model.state,hw.time_valid?hw.hour:-1);ch_hw::set_brightness(model.state.brightness);open(Page::Home);ui_timer=lv_timer_create(tick,kUiActiveMs,nullptr);chameleon_display_set_screen_off(false);ch_hw::apply_display_requests();ESP_LOGI("chameleon","UI ready: %s / 3 stages / %d actions per stage / %d frames; four games; free internal=%lu PSRAM=%lu",ch_stages[static_cast<int>(model.stage())].id,CH_ACTIVE_ANIM_COUNT,CH_FRAME_COUNT,static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));if(!storage_ok)say("存档不可用，原数据已保留");else if(!forest_storage_ok)say("森林记录不可用，原数据已保留");
+ screen_dimmed=ambient_dimmed=false;model.reset();load(storage_ready);alarm_load(storage_ready);audio_load(storage_ready);forest_load(storage_ready);hw=ch_hw::snapshot();wild_load(storage_ready);ch_hw::set_sound_enabled(model.state.sound);model.set_seed(esp_random());last_tick=last_input=now_ms();model.reset_life(last_tick);hw=ch_hw::snapshot();seen_pwr=hw.pwr_presses;seen_boot=hw.boot_presses;if(forest_storage_ok)forest.sync_date(hw.time_valid?static_cast<uint32_t>(hw.year*10000+hw.month*100+hw.day):0);model.sync_day(hw.time_valid?static_cast<uint32_t>(hw.year*10000+hw.month*100+hw.day):0);previous_needs=model.needs();rendered_scene=ch::effective_scene(model.state,hw.time_valid?hw.hour:-1);ch_hw::set_brightness(model.state.brightness);open(Page::Home);ui_timer=lv_timer_create(tick,kUiActiveMs,nullptr);chameleon_display_set_screen_off(false);ch_hw::apply_display_requests();ESP_LOGI("chameleon","UI ready: %s / 3 stages / %d actions per stage / %d frames; four games; free internal=%lu PSRAM=%lu",ch_stages[static_cast<int>(model.stage())].id,CH_ACTIVE_ANIM_COUNT,CH_FRAME_COUNT,static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),static_cast<unsigned long>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));if(!storage_ok)say("存档不可用，原数据已保留");else if(!forest_storage_ok)say(forest_storage_message());
 }

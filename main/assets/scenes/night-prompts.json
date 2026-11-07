@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "mode": "built-in image_gen",
+  "intent": "lighting-weather edit",
+  "generated_date": "2026-10-28",
+  "entries": [
+    {
+      "id": "flower-night",
+      "target": "main/assets/scenes/flower-meadow.png",
+      "source": "main/assets/scenes/source/flower-night.png",
+      "output": "main/assets/scenes/flower-night.png",
+      "prompt": "Use case: lighting-weather. Asset type: square pixel-art night background for a small ESP32 chameleon game. Edit target: the attached daytime flower forest image. Change ONLY daytime lighting to a moonlit blue-purple night. Keep the EXACT composition, large trunk positions, flower locations, clear grassy center, horizon at about 68% image height, pixel density and chunky sharp square pixels. Preserve the green and teal foliage readable in cool moonlight; rich deep blue sky rather than black. Add just a few tiny pixel stars and subtle fireflies, no large new elements. Flowers remain lightly colorful. Maintain flat crisp pixel clusters, no smoothing, gradients or blur. No characters, pets, UI, words, buildings, water, rivers, watermark or frame. Output square full opaque background."
+    },
+    {
+      "id": "mosswood-night",
+      "target": "main/assets/scenes/mosswood.png",
+      "source": "main/assets/scenes/source/mosswood-night.png",
+      "output": "main/assets/scenes/mosswood-night.png",
+      "prompt": "Use case: lighting-weather. Asset type: square pixel-art night background for a small ESP32 chameleon game. Edit target: the attached daytime moss-and-mushroom forest image. Change ONLY daytime lighting to cool blue-purple moonlit night. Keep the EXACT composition, trunk positions, mushroom/fern locations, clear grassy center, horizon at about 68% image height, pixel density and chunky sharp square pixels. Preserve readable layered green and teal foliage in moonlight. Deep blue-purple sky, never flat black. Add only a few tiny square pixel stars and sparse small warm fireflies. Maintain sharp simple square pixel clusters and limited flat palette; no smoothing, soft gradients or blur. No characters, pets, UI, words, buildings, water, rivers, watermark or frame. Output square full opaque background."
+    },
+    {
+      "id": "canopy-night",
+      "target": "main/assets/scenes/canopy.png",
+      "source": "main/assets/scenes/source/canopy-night.png",
+      "output": "main/assets/scenes/canopy-night.png",
+      "prompt": "Use case: lighting-weather. Asset type: square pixel-art night background for a small ESP32 chameleon game. Edit target: the attached daytime high-tree-canopy image. Change ONLY daytime lighting to cool moonlit blue-purple night. Preserve the EXACT composition and geometry: the broad moss-covered horizontal branch crossing the full image at approximately 60% height MUST stay at precisely the same height and thickness; both side trunks, leaves, vines and distant tree silhouettes stay in their original locations. Keep a large clear open center above the branch for a pet. Match existing coarse sharp square pixels and density exactly. Readable blue-teal foliage and rich indigo sky, never flat black. Add only a sparse few tiny square pixel stars. No extra branch, animals, characters, UI, words, buildings, water, rivers, watermark or frame. No smoothing or blur. Output square full opaque background."
+    }
+  ]
+}

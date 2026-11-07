@@ -212,7 +212,121 @@ static void approved_frames() {
     std::printf("All %zu approved frames checked in four tones; body pixels %zu/%zu/%zu; adult cyan %zu; peak pixels buffer %zu bytes.\n",
                 total_frames,body_pixels[0],body_pixels[1],body_pixels[2],cyan_pixels,peak_bytes);
 }
+static void mirrored_frames() {
+    ch_mood::clear();const auto calls=allocation_calls;
+    for(int stage=0;stage<CH_STAGE_COUNT;++stage)for(int pose:{CH_IDLE,CH_WALK}){
+        const auto &animation=ch_stages[stage].animations[pose];
+        for(int f=0;f<animation.count;++f)for(auto tone:{Tone::Original,Tone::Happy,Tone::Unhappy,Tone::Hungry,Tone::Sick}){
+            const auto *source=animation.frames[f];const auto *normal=ch_mood::frame(source,tone,stage);
+            const std::vector<uint8_t> reference(normal->data,normal->data+normal->data_size);
+            const auto *left=ch_mood::frame(source,tone,stage,true);assert(left!=source);
+            assert(ch_mood::source_for(left)==source&&ch_mood::frame(source,tone,stage,true)==left);
+            const unsigned stride=source->header.stride,alpha_stride=stride/2;
+            const size_t rgb_bytes=static_cast<size_t>(stride)*source->header.h;
+            for(unsigned y=0;y<source->header.h;++y)for(unsigned x=0;x<source->header.w;++x){
+                const unsigned reverse=source->header.w-1-x;
+                assert(!std::memcmp(left->data+y*stride+x*2,reference.data()+y*stride+reverse*2,2));
+                assert(left->data[rgb_bytes+y*alpha_stride+x]==reference[rgb_bytes+y*alpha_stride+reverse]);
+            }
+            assert(ch_mood::frame(left,Tone::Original,stage,false)==source);
+        }
+    }
+    assert(allocation_calls==calls+2&&peak_bytes==98304);
+    ch_mood::clear();fail_allocation=true;
+    const auto *source=ch_stages[CH_STAGE_BABY].animations[CH_WALK].frames[0];
+    assert(ch_mood::frame(source,Tone::Original,CH_STAGE_BABY,true)==source);
+    fail_allocation=false;ch_mood::clear();assert(live_bytes==0);
+    std::puts("Mirrored idle/walk frames preserve every tinted RGB pixel and alpha in all stages using the existing two buffers.");
+}
+static bool independent_body_color(int stage,int pose,uint16_t color) {
+    static const std::set<uint16_t> bodies[CH_STAGE_COUNT]={
+        {0xAEC8,0xAEE8,0xA6A8,0xBF09,0xB6C8,0x2C8B,0x2C4B,0x34CB},
+        {0x552C,0x550C,0x9E6A,0x4CEB,0xA68A,0xA6AA,0xC6E9,0x33CA,0x964A,0x654B,0x544A},
+        {0x9EE7,0x9EC7,0x96C7,0xB727,0x75AC}
+    };
+    if(bodies[stage].count(color))return true;
+    static const std::set<uint16_t> adult_sick={0x1BEA,0x1C8B,0x1CAB,0x1CCB,0x24AB,0x24CB,0x2D0D};
+    return stage==CH_STAGE_ADULT&&pose==CH_SICK&&adult_sick.count(color);
+}
+static void camouflage_and_patterns() {
+    ch_mood::clear();const auto allocation_start=allocation_calls;
+    size_t camo_frames=0,pattern_changed[3]{};
+    for(int stage=0;stage<CH_STAGE_COUNT;++stage)for(int pose=0;pose<CH_ANIM_COUNT;++pose){
+        const auto &animation=ch_stages[stage].animations[pose];
+        for(int f=0;f<animation.count;++f){
+            const auto *source=animation.frames[f];const auto rgb_bytes=source->header.stride*source->header.h;
+            const std::vector<uint8_t> original(source->data,source->data+source->data_size);
+            for(auto tone:{Tone::CamouflageMoss,Tone::CamouflageBark,Tone::CamouflageMoon}){
+                const auto *output=ch_mood::frame(source,tone,stage);assert(output!=source);++camo_frames;
+                assert(ch_mood::frame(source,tone,stage)==output&&ch_mood::source_for(output)==source);
+                assert(!std::memcmp(&source->header,&output->header,sizeof(source->header)));
+                assert(!std::memcmp(output->data+rgb_bytes,original.data()+rgb_bytes,source->data_size-rgb_bytes));
+                for(unsigned y=0;y<source->header.h;++y)for(unsigned x=0;x<source->header.w;++x){
+                    const auto before=pixel(source,x,y),after=pixel(output,x,y);
+                    const bool skin=source->data[rgb_bytes+y*(source->header.stride/2)+x]&&independent_body_color(stage,pose,before);
+                    assert((skin?after!=before:after==before)&&"camouflage may recolor only the independently approved skin palette");
+                }
+                // A selected cosmetic must not make a camouflage body easier
+                // to see, nor change its eye/outline/alpha pixels.
+                assert(ch_mood::frame(source,tone,stage,false,3)==output);
+            }
+            for(auto tone:{Tone::Original,Tone::Happy})for(uint8_t pattern=1;pattern<=3;++pattern){
+                const auto *base=ch_mood::frame(source,tone,stage);
+                const std::vector<uint8_t> untattooed(base->data,base->data+base->data_size);
+                const auto *output=ch_mood::frame(source,tone,stage,false,pattern);
+                assert(ch_mood::frame(source,tone,stage,false,pattern)==output);
+                const bool allowed=stage==CH_STAGE_ADULT&&pose!=CH_SICK&&pose!=CH_SLEEP;
+                assert(!std::memcmp(output->data+rgb_bytes,untattooed.data()+rgb_bytes,source->data_size-rgb_bytes));
+                size_t changed=0;
+                for(unsigned y=0;y<source->header.h;++y)for(unsigned x=0;x<source->header.w;++x){
+                    const size_t offset=y*source->header.stride+x*2;
+                    const bool differs=std::memcmp(output->data+offset,untattooed.data()+offset,2)!=0;
+                    if(differs){
+                        assert(allowed&&source->data[rgb_bytes+y*(source->header.stride/2)+x]&&independent_body_color(stage,pose,pixel(source,x,y)));
+                        ++changed;
+                    }
+                }
+                if(allowed){assert(changed>0&&"adult cosmetics must visibly mark the approved green cells");pattern_changed[pattern-1]+=changed;}
+                else assert(changed==0&&"baby/teen, sick and sleep art must retain their approved surface");
+                if(allowed&&pose==CH_WALK){
+                    const std::vector<uint8_t> right(output->data,output->data+output->data_size);
+                    const auto *left=ch_mood::frame(source,tone,stage,true,pattern);
+                    for(unsigned y=0;y<source->header.h;++y)for(unsigned x=0;x<source->header.w;++x){
+                        const unsigned reverse=source->header.w-1-x;
+                        assert(!std::memcmp(left->data+y*source->header.stride+x*2,right.data()+y*source->header.stride+reverse*2,2));
+                        assert(left->data[rgb_bytes+y*(source->header.stride/2)+x]==right[rgb_bytes+y*(source->header.stride/2)+reverse]);
+                    }
+                }
+            }
+            for(auto tone:{Tone::Sick,Tone::Hungry,Tone::Unhappy}){
+                const auto *unmarked=ch_mood::frame(source,tone,stage);
+                assert(ch_mood::frame(source,tone,stage,false,1)==unmarked&&"negative care feedback has priority over cosmetics");
+            }
+            assert(!std::memcmp(source->data,original.data(),original.size()));
+        }
+    }
+    assert(camo_frames==CH_FRAME_COUNT*3&&allocation_calls==allocation_start+2&&peak_bytes==98304);
+    for(auto changed:pattern_changed)assert(changed>5000);
+    const auto *adult=ch_stages[CH_STAGE_ADULT].animations[CH_IDLE].frames[0];
+    std::vector<std::vector<uint8_t>> variations;
+    for(uint8_t pattern=1;pattern<=3;++pattern){
+        const auto *image=ch_mood::frame(adult,Tone::Original,CH_STAGE_ADULT,false,pattern);
+        variations.emplace_back(image->data,image->data+image->data_size);
+    }
+    assert(variations[0]!=variations[1]&&variations[1]!=variations[2]&&variations[0]!=variations[2]);
+    assert(ch_mood::frame(adult,Tone::Original,CH_STAGE_ADULT,false,255)==adult);
+    assert(ch_mood::frame(adult,static_cast<Tone>(255),CH_STAGE_ADULT)==adult);
+    ch_mood::clear();fail_allocation=true;
+    assert(ch_mood::frame(adult,Tone::CamouflageMoon,CH_STAGE_ADULT)==adult);
+    assert(ch_mood::frame(adult,Tone::Original,CH_STAGE_ADULT,false,3)==adult);
+    fail_allocation=false;
+    assert(ch_mood::frame(adult,Tone::Original,CH_STAGE_ADULT,false,3)!=adult);
+    ch_mood::clear();assert(!live_bytes&&allocations.empty());
+    std::printf("World appearance checks: %zu camouflage frames, adult skin marks %zu/%zu/%zu; eyes/outline/cyan/alpha and all source assets unchanged; priorities, mirrored marks and allocation retry passed.\n",camo_frames,pattern_changed[0],pattern_changed[1],pattern_changed[2]);
+}
 int main() {
     priority(); target_colors_and_shading(); buffers_and_fallbacks(); adult_sick_cache_classification(); approved_frames();
-    std::puts("Runtime mood-color checks passed: sleep priority, exact targets, shading, preserved details/alpha/assets, cache invalidation, PSRAM reuse, failure fallback.");
+    mirrored_frames();
+    camouflage_and_patterns();
+    std::puts("Runtime mood-color checks passed: sleep priority, exact targets, shading, preserved details/alpha/assets, cache invalidation, PSRAM reuse, failure fallback, mirrored walking.");
 }

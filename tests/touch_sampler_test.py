@@ -129,6 +129,9 @@ inline bool task_creation_ok = true;
 inline Callback registered_callback;
 inline void (*created_task)(void *);
 inline bool handler_removed, irq_disabled;
+inline std::vector<uint32_t> recovery_delays;
+inline void (*after_delay)();
+inline void vTaskDelay(TickType_t wait) { recovery_delays.push_back(wait); tick_ms+=wait; if(after_delay) after_delay(); }
 inline void (*after_read)();
 inline void (*after_get_data)();
 inline int64_t esp_timer_get_time() { return static_cast<int64_t>(tick_ms) * 1000; }
@@ -191,7 +194,7 @@ static void reset_runtime() {
     steps.clear(); step_index=0; tick_ms=100;
     reads=cache_reads=adapter_notifications=cancellations=deleted_tasks=critical_depth=0;
     registration_error=ESP_OK; task_creation_ok=true; handler_removed=irq_disabled=false;
-    after_read=after_get_data=nullptr;
+    after_read=after_get_data=after_delay=nullptr;recovery_delays.clear();
 }
 static void run_sampler() {
     assert(chameleon_touch_start(&touch, &input) == ESP_OK);
@@ -249,13 +252,15 @@ int main() {
 
     reset_runtime();
     steps = {{portMAX_DELAY,0,true,ESP_OK,0}, {0,0,false,ESP_OK,1,20,30}};
-    for(int i=0;i!=201;++i)steps.push_back({5,5,false,ESP_ERR_INVALID_RESPONSE,1,900,900});
+    for(int i=0;i!=7;++i)steps.push_back({5,5,false,ESP_ERR_INVALID_RESPONSE,1,900,900});
+    steps.push_back({5,1001,false,ESP_ERR_INVALID_RESPONSE,1,900,900});
     steps.push_back({5,5,false,ESP_OK,0});
     steps.push_back({5,5,false,ESP_OK,1,50,60});
     steps.push_back({5,5,false,ESP_OK,0});
     run_sampler();
-    assert(cache_reads==4 && consume(1100)==0 && cancellations==1);
-    assert(consume(1115)==1 && consume(1120)==0);
+    assert((recovery_delays==std::vector<uint32_t>{20,40,80,100,100,100,100}));
+    assert(cache_reads==4 && consume(1576)==0 && cancellations==1);
+    assert(consume(1686)==1 && consume(1691)==0);
 
     reset_runtime();
     task_creation_ok=false;
@@ -276,6 +281,32 @@ int main() {
     publish_sampler(nullptr);
     registered_callback(&touch); // An in-flight ISR after revocation is inert.
     assert(critical_depth == 0);
+}
+"""
+
+
+ERROR_RECOVERY_SCENARIOS = SAMPLER_SCENARIOS.split("int main() {", 1)[0] + r"""
+static void turn_dark_while_backing_off(){after_delay=nullptr;chameleon_touch_set_screen_off(true);}
+int main(){
+    // Isolated failures retain the old 5ms retry. Any successful report resets
+    // the streak, including a real release, so normal taps do not inherit it.
+    reset_runtime();steps={{portMAX_DELAY,0,true,ESP_OK,0},{0,0,false,ESP_FAIL,0},
+        {5,5,false,ESP_OK,1,20,30},{5,5,false,ESP_OK,0},
+        {5,5,false,ESP_FAIL,0},{5,5,false,ESP_OK,1,40,50},{5,5,false,ESP_OK,0}};
+    run_sampler();assert(recovery_delays.empty()&&reads==6&&cache_reads==4);
+    assert(consume(105)==1&&consume(110)==0&&consume(120)==1&&consume(125)==0);
+    // Long failure bursts saturate at 100ms rather than growing indefinitely.
+    reset_runtime();steps={{portMAX_DELAY,0,true,ESP_OK,0},{0,0,false,ESP_FAIL,0}};
+    for(int i=0;i<30;++i)steps.push_back({5,5,true,ESP_FAIL,0});
+    steps.push_back({5,5,true,ESP_OK,0});steps.push_back({5,5,false,ESP_OK,1,60,70});steps.push_back({5,5,false,ESP_OK,0});
+    run_sampler();assert(recovery_delays.size()==30&&recovery_delays[0]==20&&recovery_delays[1]==40&&recovery_delays[2]==80);
+    for(size_t i=3;i<recovery_delays.size();++i)assert(recovery_delays[i]==100);
+    assert(reads==34&&cache_reads==3);assert(consume(tick_ms-5)==1&&consume(tick_ms)==0);
+    // A key-driven dark transition during a recovery delay stops all further
+    // I2C access. Queued IRQ notifications never bypass the screen gate.
+    reset_runtime();steps={{portMAX_DELAY,0,true,ESP_OK,0},{0,0,false,ESP_FAIL,0},
+        {5,5,true,ESP_FAIL,0},{portMAX_DELAY,1000,true,ESP_FAIL,0}};
+    after_delay=turn_dark_while_backing_off;run_sampler();assert(reads==2&&cache_reads==0&&irq_disabled);assert(!record_current_report(10,20,true,tick_ms));
 }
 """
 
@@ -438,6 +469,15 @@ class TouchSamplerChecks(unittest.TestCase):
         )}
         headers["transport_stubs.h"] = TRANSPORT_STUBS
         self.compile_and_run(TRANSITION_SCENARIOS, headers)
+
+    def test_consecutive_error_backoff_caps_resets_and_obeys_dark_gate(self):
+        headers = {name: '#include "transport_stubs.h"\n' for name in (
+            "esp_err.h", "esp_lcd_touch.h", "lvgl.h", "esp_lv_adapter.h",
+            "esp_log.h", "esp_timer.h", "freertos/FreeRTOS.h", "freertos/task.h",
+            "driver/gpio.h",
+        )}
+        headers["transport_stubs.h"] = TRANSPORT_STUBS
+        self.compile_and_run(ERROR_RECOVERY_SCENARIOS, headers)
 
 
 if __name__ == "__main__":

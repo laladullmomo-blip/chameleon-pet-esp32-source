@@ -32,7 +32,7 @@ uint64_t deadline(uint64_t now, uint64_t after) {
     return now > UINT64_MAX - after ? UINT64_MAX : now + after;
 }
 bool valid_item(Item item) { return static_cast<unsigned>(item) < kItemCount; }
-bool valid_scene(Scene scene) { return static_cast<unsigned>(scene) <= static_cast<unsigned>(Scene::MeadowNight); }
+bool valid_scene(Scene scene) { return static_cast<unsigned>(scene) < kSceneCount; }
 bool valid_hour(int hour) { return hour >= 0 && hour < 24; }
 bool valid_encounter(Encounter kind) { return static_cast<unsigned>(kind) <= static_cast<unsigned>(Encounter::Firefly); }
 bool wet_weather(Weather weather) { return weather == Weather::Rain || weather == Weather::Storm; }
@@ -78,7 +78,21 @@ void normalize_name(char (&out)[40], const char (&in)[40]) {
 }
 } // namespace
 
-bool is_branch(Scene scene) { return scene == Scene::Forest || scene == Scene::Night; }
+bool is_branch(Scene scene) {
+    return scene == Scene::Forest || scene == Scene::Night || scene == Scene::Canopy || scene == Scene::CanopyNight;
+}
+bool is_night_scene(Scene scene) {
+    return scene == Scene::Night || scene == Scene::MeadowNight || scene == Scene::FlowerNight
+        || scene == Scene::MosswoodNight || scene == Scene::CanopyNight;
+}
+int scene_baseline(Scene scene) {
+    return scene == Scene::Forest ? 280 : scene == Scene::Night ? 296
+        : scene == Scene::Canopy || scene == Scene::CanopyNight ? 280 : 315;
+}
+float roaming_limit(GrowthStage stage, Scene scene) {
+    const float limit = stage == GrowthStage::Baby ? 66.f : stage == GrowthStage::Teen ? 52.f : 46.f;
+    return is_branch(scene) ? limit * .85f : limit;
+}
 bool is_food(Item item) { return static_cast<unsigned>(item) < 4; }
 int item_price(Item item) { return valid_item(item) ? kPrices[static_cast<unsigned>(item)] : 0; }
 const char *item_name(Item item) { return valid_item(item) ? kItemNames[static_cast<unsigned>(item)] : "未知道具"; }
@@ -114,6 +128,9 @@ Scene effective_scene(const State &state, int hour) {
     const bool night = phase_for_hour(hour) == Phase::Night;
     if (base == Scene::Forest || base == Scene::Night) return night ? Scene::Night : Scene::Forest;
     if (base == Scene::Meadow || base == Scene::MeadowNight) return night ? Scene::MeadowNight : Scene::Meadow;
+    if (base == Scene::FlowerMeadow || base == Scene::FlowerNight) return night ? Scene::FlowerNight : Scene::FlowerMeadow;
+    if (base == Scene::Mosswood || base == Scene::MosswoodNight) return night ? Scene::MosswoodNight : Scene::Mosswood;
+    if (base == Scene::Canopy || base == Scene::CanopyNight) return night ? Scene::CanopyNight : Scene::Canopy;
     return Scene::Clearing;
 }
 
@@ -134,6 +151,7 @@ void Model::reset() {
     weather_seen_ = false; previous_weather_ = Weather::Unknown;
     weather_clock_ = rainbow_until_ = 0;
     for (auto &value : published_) value = -1;
+    life_style_ = 0;
     sync_stats(); reset_life(); dirty_ = true;
 }
 void Model::restore(const State &saved) {
@@ -624,7 +642,7 @@ void Model::stop_grip() { gripping_ = false; tilt_stable_ = false; }
 void Model::update_position(uint64_t now) {
     if (life_.has_action && life_.pose == Pose::Walk && life_.duration) {
         const double progress = bounded((now >= life_.start ? now - life_.start : 0) / static_cast<double>(life_.duration), 0.0, 1.0);
-        life_.x = bounded(static_cast<float>(walk_from_ + (walk_to_ - walk_from_) * progress), -24.f, 24.f);
+        life_.x = bounded(static_cast<float>(walk_from_ + (walk_to_ - walk_from_) * progress), -walk_limit_, walk_limit_);
     }
 }
 Life Model::life_output(const char *note) const {
@@ -632,25 +650,56 @@ Life Model::life_output(const char *note) const {
 }
 void Model::reset_life(uint64_t now) {
     life_ = Life{}; life_clock_ = last_interaction_ = seen_interaction_ = now;
-    quiet_ms_ = 8000 + static_cast<uint32_t>(random_unit() * 4000);
+    quiet_ms_ = 8000 + static_cast<uint32_t>(random_unit() * 4000) + (life_style_ == 2 ? 4000 : 0);
     next_action_ = deadline(now, quiet_ms_); wake_grace_until_ = nap_grace_until_ = 0;
     nap_started_ = tilt_stable_at_ = 0; walk_from_ = walk_to_ = 0; last_choice_ = -1;
     gripping_ = tilt_stable_ = nap_tracked_ = last_sleeping_ = false;
     friendly_approach_ = false;
     last_sleep_reason_ = SleepReason::None;
+    walk_limit_ = roaming_limit(stage(), state.scene);
+}
+void Model::set_life_style(uint8_t style) {
+    style = style <= 3 ? style : 0;
+    if (style == life_style_) return;
+    const bool was_slow = life_style_ == 2;
+    life_style_ = style;
+    // A learned temperament takes effect at the next route. Preserve a walk
+    // that is already on screen rather than changing its duration mid-step.
+    if (!life_.has_action && was_slow != (style == 2)) {
+        quiet_ms_ = style == 2 ? quiet_ms_ + 4000 : quiet_ms_ >= 4000 ? quiet_ms_ - 4000 : 0;
+        next_action_ = std::max(life_clock_, deadline(last_interaction_, quiet_ms_));
+    }
 }
 void Model::life_interaction(uint64_t now) {
-    now = std::max(now, life_clock_); update_position(now); life_clock_ = now;
+    // Stop exactly where the last displayed step was. A touch must not first
+    // replay a stale route when the caller has been looking at a menu.
+    now = std::max(now, life_clock_); life_clock_ = now;
     last_interaction_ = now; seen_interaction_ = std::max(seen_interaction_, now);
-    quiet_ms_ = 8000 + static_cast<uint32_t>(random_unit() * 4000);
+    quiet_ms_ = 8000 + static_cast<uint32_t>(random_unit() * 4000) + (life_style_ == 2 ? 4000 : 0);
     next_action_ = deadline(now, quiet_ms_); wake_grace_until_ = deadline(now, kWakeGraceMs);
-    clear_life_pose(); stop_grip();
+    clear_life_pose(); life_.facing_left = false; stop_grip();
 }
 Life Model::life_step(uint64_t now, int hour, Weather weather, float tilt, Scene scene,
                       bool active, uint64_t last_interaction, bool manual_busy) {
     (void)tilt; // Legacy call signature retained; tilting no longer affects life.
     sync_stats(); sync_timers(); update_sickness();
-    now = std::max(now, life_clock_); update_position(now); life_clock_ = now;
+    walk_limit_ = roaming_limit(stage(), scene);
+    life_.x = bounded(life_.x, -walk_limit_, walk_limit_);
+    walk_from_ = bounded(walk_from_, -walk_limit_, walk_limit_);
+    walk_to_ = bounded(walk_to_, -walk_limit_, walk_limit_);
+    now = std::max(now, life_clock_);
+    const uint64_t visible_elapsed = now - life_clock_;
+    const bool can_move = active && state.auto_life && !state.sleeping && !state.sick && state.health >= 40
+        && state.mood >= 35 && !starving() && !manual_busy && !busy(now) && !wet_weather(weather)
+        && last_interaction <= seen_interaction_;
+    if (can_move) {
+        // A screen/worker stall is not an instruction to teleport across the
+        // route. Resume its visible timeline instead of catching up movement.
+        if (visible_elapsed > 1000 && life_.has_action && life_.pose == Pose::Walk)
+            life_.start = deadline(life_.start, visible_elapsed);
+        else update_position(now);
+    }
+    life_clock_ = now;
     clock_ = std::max(clock_, now);
     observe_weather(weather, now);
     if (last_interaction > seen_interaction_) life_interaction(last_interaction);
@@ -664,7 +713,7 @@ Life Model::life_step(uint64_t now, int hour, Weather weather, float tilt, Scene
     if (!state.sleeping) nap_tracked_ = false;
     last_sleeping_ = state.sleeping; last_sleep_reason_ = state.sleep_reason;
     if (manual_busy || busy(now)) {
-        clear_life_pose(); stop_grip(); next_action_ = std::max(next_action_, deadline(now, quiet_ms_));
+        clear_life_pose(); life_.facing_left = false; stop_grip(); next_action_ = std::max(next_action_, deadline(now, quiet_ms_));
         return life_output("等当前互动完成");
     }
     if (!state.auto_life) {
@@ -673,8 +722,10 @@ Life Model::life_step(uint64_t now, int hour, Weather weather, float tilt, Scene
         return life_output("自主生活已暂停");
     }
     if (state.sleeping) {
-        clear_life_pose(); stop_grip();
-        const bool morning = state.auto_world && valid_hour(hour) && hour >= 7 && hour < 21;
+        clear_life_pose(); life_.facing_left = false; stop_grip();
+        // Once a routine has begun, disabling the scenery/weather setting
+        // must not remove its real-clock morning wake condition.
+        const bool morning = valid_hour(hour) && hour >= 7 && hour < 21;
         const bool rested = state.sleep_reason == SleepReason::Nap && (stats_[2] >= 35 - 1e-9 || (now >= nap_started_ && now - nap_started_ >= kMaxNapMs));
         if ((state.sleep_reason == SleepReason::Routine && morning) || rested) {
             wake(); return life_output("休息好了，醒来看看森林");
@@ -682,7 +733,7 @@ Life Model::life_step(uint64_t now, int hour, Weather weather, float tilt, Scene
         return life_output(state.sleep_reason == SleepReason::Nap ? "在原来的栖息地打个小盹" : "安静睡觉，恢复精力");
     }
     if (state.sick || state.health < 40 || state.mood < 35 || starving()) {
-        clear_life_pose(); stop_grip(); next_action_ = std::max(next_action_, deadline(now, quiet_ms_));
+        clear_life_pose(); life_.facing_left = false; stop_grip(); next_action_ = std::max(next_action_, deadline(now, quiet_ms_));
         return life_output("先休息一下，等你来照顾");
     }
     stop_grip();
@@ -713,28 +764,45 @@ Life Model::life_step(uint64_t now, int hour, Weather weather, float tilt, Scene
         clear_life_pose(); next_action_ = deadline(now, quiet_ms_);
     }
     if (life_.has_action && now >= deadline(life_.start, life_.duration)) {
-        clear_life_pose(); next_action_ = deadline(now, 8000 + static_cast<uint32_t>(random_unit() * 8000));
+        clear_life_pose();
+        const uint32_t pause_base = life_style_ == 1 ? 2000 : life_style_ == 2 ? 6000 : 3000;
+        const uint32_t pause_range = life_style_ == 1 ? 2000 : life_style_ == 2 ? 4000 : 3000;
+        next_action_ = deadline(now, pause_base + static_cast<uint32_t>(random_unit() * pause_range));
     }
     if (!quiet) { clear_life_pose(); return life_output("安静地陪着你"); }
     const bool friendly = state.affinity >= 50 && rainbow_weather(weather);
     if (!life_.has_action && now >= next_action_) {
-        // Familiar pets greet their companion more often. Preserve the exact
-        // original five-way choice and RNG consumption below the threshold.
+        // Alternate a real walk with the original quiet gestures, so a pet
+        // visibly explores rather than spending most of its time standing.
         int choice = static_cast<int>(random_unit() * (friendly ? 7 : 5));
         if (choice >= 5) choice = 3; // Three of seven tickets are a wave.
-        if (choice == last_choice_) choice = (choice + 1) % 5;
+        if (life_style_ == 1) {
+            if (last_choice_ < 0 || random_unit() < .65) choice = 0;
+        } else if (life_style_ == 3) {
+            choice = last_choice_ == 0 ? 3 : 0;
+        } else {
+            if (last_choice_ != 0) choice = 0;
+            else if (choice == 0) choice = 1;
+        }
         last_choice_ = choice;
         constexpr Pose poses[5] = {Pose::Walk, Pose::Stretch, Pose::Blink, Pose::Wave, Pose::Idle};
-        constexpr uint32_t durations[5] = {2400, 1800, 800, 1600, 2600};
+        constexpr uint32_t durations[5] = {4000, 1800, 800, 1600, 2600};
         life_.has_action = true; life_.pose = poses[choice]; life_.duration = durations[choice]; life_.start = now;
         if (choice == 0) {
             walk_from_ = life_.x;
-            friendly_approach_ = friendly && state.affinity >= 80 && std::abs(life_.x) >= 4 && random_unit() < .75;
+            friendly_approach_ = life_style_ == 3 && std::abs(life_.x) >= 4;
+            if (!friendly_approach_) friendly_approach_ = friendly && state.affinity >= 80 && std::abs(life_.x) >= 4 && random_unit() < .75;
             if (friendly_approach_) walk_to_ = 0;
             else {
-                const float direction = life_.x >= 12 ? -1 : life_.x <= -12 ? 1 : random_unit() < .5 ? -1 : 1;
-                walk_to_ = bounded(walk_from_ + direction * static_cast<float>(12 + random_unit() * 12), -24.f, 24.f);
+                const float limit = roaming_limit(stage(), scene);
+                const float direction = life_.x >= limit * .35f ? -1 : life_.x <= -limit * .35f ? 1 : random_unit() < .5 ? -1 : 1;
+                const float reach = life_style_ == 1 ? 1.f : life_style_ == 3 ? static_cast<float>(.25 + random_unit() * .2) : static_cast<float>(.65 + random_unit() * .35);
+                walk_to_ = direction * limit * reach;
             }
+            life_.facing_left = walk_to_ < walk_from_;
+            // Pixel motion follows the 4–8 FPS source poses at an easy pace;
+            // autonomous steps do not spend additional energy or rewards.
+            life_.duration = static_cast<uint32_t>(bounded(std::abs(walk_to_ - walk_from_) / (life_style_ == 2 ? 10.f : 14.f) * 1000.f, 2200.f, life_style_ == 2 ? 14000.f : 8000.f));
         }
     }
     if (life_.has_action) {

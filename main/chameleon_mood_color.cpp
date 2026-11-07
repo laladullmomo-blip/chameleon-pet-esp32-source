@@ -17,6 +17,8 @@ struct Slot {
     const lv_image_dsc_t *original = nullptr;
     Tone tone = Tone::Original;
     int stage = -1;
+    bool mirrored = false;
+    uint8_t pattern = 0;
 };
 struct Memo { uint16_t source = 0, target = 0; bool valid = false; };
 Slot slots[2];
@@ -72,6 +74,13 @@ bool adult_sick_source(const lv_image_dsc_t *source, int stage) {
         if (animation.frames[i] == source) return true;
     return false;
 }
+bool adult_sleep_source(const lv_image_dsc_t *source, int stage) {
+    if (stage != CH_STAGE_ADULT) return false;
+    const auto &animation = ch_stages[CH_STAGE_ADULT].animations[CH_SLEEP];
+    for (int i = 0; i < animation.count; ++i)
+        if (animation.frames[i] == source) return true;
+    return false;
+}
 int identify(const lv_image_dsc_t *source) {
     for (int stage = 0; stage < CH_STAGE_COUNT; ++stage)
         for (int pose = 0; pose < CH_ANIM_COUNT; ++pose) {
@@ -90,7 +99,8 @@ uint16_t recolor(uint16_t source, Tone tone, int stage, bool adult_sick) {
         // Targets: #B2D94C, #C88845, #B6B978, #8A9E93. Integer HSV preserves
         // source shading while the dominant body color maps to the target.
         constexpr HSV targets[] = {{0,0,0}, {77,166,217}, {31,167,200},
-                                   {63,90,185}, {147,32,158}};
+                                   {63,90,185}, {147,32,158},
+                                   {94,111,130}, {32,112,136}, {211,93,157}};
         // RGB565-expanded approved dominant greens: AEC8, A6AA, 96C7.
         constexpr int base_v[] = {219,215,219}, base_s[] = {178,158,189};
         const int reference = stage >= 0 && stage < CH_STAGE_COUNT ? stage : CH_STAGE_BABY;
@@ -101,6 +111,23 @@ uint16_t recolor(uint16_t source, Tone tone, int stage, bool adult_sick) {
     }
     memo = {source, result, true};
     return result;
+}
+uint16_t patterned(uint16_t tinted, unsigned x, unsigned y, uint8_t pattern) {
+    const bool marked = pattern == 1 ? (x / 3 + y / 4) % 5 == 0 :
+                        pattern == 2 ? (x + y / 2) % 17 <= 2 :
+                                       (x * 11 + y * 7) % 31 < 2;
+    if (!marked) return tinted;
+    const RGB colors[] = {{0,0,0}, {46,112,67}, {159,218,221}, {248,202,74}};
+    const RGB base = unpack(tinted); RGB decoration = colors[pattern];
+    // The existing body mask and a shade-relative mix keep eyes, outlines,
+    // abdomen and cyan stripes intact; marks use original 128px source cells.
+    const int shade = std::max({base.r,base.g,base.b});
+    decoration.r = decoration.r * shade / 219;
+    decoration.g = decoration.g * shade / 219;
+    decoration.b = decoration.b * shade / 219;
+    return pack({std::min(255,(base.r*2+decoration.r*3)/5),
+                 std::min(255,(base.g*2+decoration.g*3)/5),
+                 std::min(255,(base.b*2+decoration.b*3)/5)});
 }
 } // namespace
 
@@ -117,9 +144,11 @@ const void *source_for(const void *source) {
     return source;
 }
 
-const lv_image_dsc_t *frame(const lv_image_dsc_t *input, Tone tone, int stage) {
+const lv_image_dsc_t *frame(const lv_image_dsc_t *input, Tone tone, int stage, bool mirror_x, uint8_t pattern) {
     const auto *source = static_cast<const lv_image_dsc_t *>(source_for(input));
-    if (!source || tone == Tone::Original || static_cast<unsigned>(tone) > static_cast<unsigned>(Tone::Sick)) return source;
+    if (!source || static_cast<unsigned>(tone) > static_cast<unsigned>(Tone::CamouflageMoon)) return source;
+    if (pattern > 3) pattern = 0;
+    if (tone == Tone::Original && !mirror_x && !pattern) return source;
     const auto &header = source->header;
     const size_t rgb_bytes = static_cast<size_t>(header.stride) * header.h;
     // Bound the RGB plane before adding alpha. The header's 16-bit fields
@@ -132,7 +161,9 @@ const lv_image_dsc_t *frame(const lv_image_dsc_t *input, Tone tone, int stage) {
         (header.flags & (LV_IMAGE_FLAGS_COMPRESSED | LV_IMAGE_FLAGS_ALLOCATED | LV_IMAGE_FLAGS_PREMULTIPLIED | LV_IMAGE_FLAGS_CUSTOM_DRAW))) return source;
     if (stage < 0 || stage >= CH_STAGE_COUNT) stage = identify(source);
     const bool adult_sick = adult_sick_source(source, stage);
-    for (int i = 0; i < 2; ++i) if (slots[i].original == source && slots[i].tone == tone && slots[i].stage == stage) {
+    if (stage != CH_STAGE_ADULT || adult_sick || adult_sleep_source(source,stage) || (tone != Tone::Original && tone != Tone::Happy)) pattern = 0;
+    if (tone == Tone::Original && !mirror_x && !pattern) return source;
+    for (int i = 0; i < 2; ++i) if (slots[i].original == source && slots[i].tone == tone && slots[i].stage == stage && slots[i].mirrored == mirror_x && slots[i].pattern == pattern) {
         last_slot = i; return &slots[i].image;
     }
     const int next = last_slot < 0 ? 0 : 1 - last_slot;
@@ -150,13 +181,19 @@ const lv_image_dsc_t *frame(const lv_image_dsc_t *input, Tone tone, int stage) {
     }
     const auto *alpha = source->data + rgb_bytes;
     for (unsigned y = 0; y < header.h; ++y) for (unsigned x = 0; x < header.w; ++x) {
-        if (!alpha[y * (header.stride / 2) + x]) continue;
         const size_t offset = y * header.stride + x * 2;
         uint16_t color; std::memcpy(&color, source->data + offset, sizeof(color));
-        color = recolor(color, tone, stage, adult_sick);
-        std::memcpy(slot.pixels + offset, &color, sizeof(color));
+        if (alpha[y * (header.stride / 2) + x] && tone != Tone::Original) color = recolor(color, tone, stage, adult_sick);
+        if (pattern && alpha[y * (header.stride / 2) + x]) {
+            uint16_t original; std::memcpy(&original, source->data + offset, sizeof(original));
+            const RGB original_rgb = unpack(original);
+            if (body_green(original_rgb,hsv(original_rgb),stage,adult_sick)) color = patterned(color,x,y,pattern);
+        }
+        const unsigned column = mirror_x ? header.w - 1 - x : x;
+        std::memcpy(slot.pixels + y * header.stride + column * 2, &color, sizeof(color));
+        slot.pixels[rgb_bytes + y * (header.stride / 2) + column] = alpha[y * (header.stride / 2) + x];
     }
-    slot.original = source; slot.tone = tone; slot.stage = stage; last_slot = next;
+    slot.original = source; slot.tone = tone; slot.stage = stage; slot.mirrored = mirror_x; slot.pattern = pattern; last_slot = next;
     return &slot.image;
 }
 

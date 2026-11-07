@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "mode": "built-in image_gen",
+  "prompt_set": "main/assets/scenes/night-prompts.json",
+  "assets": [
+    {
+      "id": "flower-night",
+      "file": "main/assets/scenes/flower-night.png",
+      "source_copy": "main/assets/scenes/source/flower-night.png",
+      "dimensions": [
+        1254,
+        1254
+      ],
+      "mode": "RGB",
+      "fully_opaque": true,
+      "sha256": "dbd10562fff74bddd16edf1b7427b286805d06d27900876fcd779755f46f4371"
+    },
+    {
+      "id": "mosswood-night",
+      "file": "main/assets/scenes/mosswood-night.png",
+      "source_copy": "main/assets/scenes/source/mosswood-night.png",
+      "dimensions": [
+        1254,
+        1254
+      ],
+      "mode": "RGB",
+      "fully_opaque": true,
+      "sha256": "61441a595dbccdef54fe0de4172c24789cea17f3dffb1c3fe6dd101b853f9e2a"
+    },
+    {
+      "id": "canopy-night",
+      "file": "main/assets/scenes/canopy-night.png",
+      "source_copy": "main/assets/scenes/source/canopy-night.png",
+      "dimensions": [
+        1254,
+        1254
+      ],
+      "mode": "RGB",
+      "fully_opaque": true,
+      "sha256": "294df687a9e0bb5f97905d371a31e900dcbc7129a4e9b0c54227952d2f648e79"
+    }
+  ]
+}

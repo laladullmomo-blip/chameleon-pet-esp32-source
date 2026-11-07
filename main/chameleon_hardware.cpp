@@ -75,7 +75,7 @@ std::atomic<void (*)()> ui_wake_callback{nullptr};
 QueueHandle_t key_edges=nullptr;
 std::atomic<bool> key_edges_lost{false};
 i2c_master_dev_handle_t pmu = nullptr;
-bool wifi_ready = false, wifi_started = false, ap_active = false;
+bool wifi_ready = false, wifi_started = false, ap_active = false, ap_cleanup_pending = false;
 httpd_handle_t http_server = nullptr;
 char setup_token[20]{};
 int64_t weather_received_ms = 0;
@@ -449,51 +449,8 @@ esp_err_t setup_handler(httpd_req_t *request) {
     }
     cJSON_Delete(json); return setup_response(request,success,result);
 }
-bool start_setup_server() {
-    if(http_server) return true;
-    httpd_config_t cfg=HTTPD_DEFAULT_CONFIG(); cfg.stack_size=6144; cfg.max_uri_handlers=4;
-    if(httpd_start(&http_server,&cfg)!=ESP_OK) return false;
-    httpd_uri_t page{}; page.uri="/"; page.method=HTTP_GET; page.handler=page_handler;
-    httpd_uri_t state{}; state.uri="/api/status"; state.method=HTTP_GET; state.handler=status_handler;
-    httpd_uri_t setup{}; setup.uri="/api/setup"; setup.method=HTTP_POST; setup.handler=setup_handler;
-    if(httpd_register_uri_handler(http_server,&page)!=ESP_OK
-       || httpd_register_uri_handler(http_server,&state)!=ESP_OK
-       || httpd_register_uri_handler(http_server,&setup)!=ESP_OK) {
-        httpd_stop(http_server); http_server=nullptr;
-        return false;
-    }
-    return true;
-}
-void toggle_ap(bool enabled) {
-    if(enabled==ap_active) return;
-    const auto cfg=net_config();
-    if(enabled) {
-        if(esp_wifi_set_mode(cfg.ssid[0] ? WIFI_MODE_APSTA : WIFI_MODE_AP)!=ESP_OK) { message("热点启动失败"); return; }
-        wifi_config_t ap{};
-        memcpy(ap.ap.ssid,AP_SSID,sizeof(AP_SSID)); memcpy(ap.ap.password,AP_PASSWORD,sizeof(AP_PASSWORD));
-        ap.ap.ssid_len=strlen(AP_SSID); ap.ap.channel=1; ap.ap.max_connection=2; ap.ap.authmode=WIFI_AUTH_WPA2_PSK;
-        if(esp_wifi_set_config(WIFI_IF_AP,&ap)!=ESP_OK) { message("热点配置失败"); return; }
-        if(!wifi_started) { if(esp_wifi_start()!=ESP_OK) { message("热点启动失败"); return; } wifi_started=true; }
-        // Keep the state false until the HTTP service is ready. This makes a
-        // failed start retryable on the next loop instead of leaving the UI
-        // believing a dead provisioning service is active.
-        if(!start_setup_server()) {
-            { Guard lock(status_mutex); status.provisioning=false; status.ip[0]=0; }
-            message("设置页面启动失败，稍后重试");
-            return;
-        }
-        ap_active=true;
-        Guard lock(status_mutex); status.provisioning=true;
-        snprintf(status.ip,sizeof(status.ip),"192.168.4.1"); snprintf(status.message,sizeof(status.message),"连接 Juanjuan-Setup，密码 juanjuan");
-    } else {
-        if(http_server) { httpd_stop(http_server); http_server=nullptr; }
-        ap_active=false;
-        if(cfg.ssid[0]) esp_wifi_set_mode(WIFI_MODE_STA);
-        else if(wifi_started) { esp_wifi_stop(); wifi_started=false; }
-        Guard lock(status_mutex); status.provisioning=false; status.ip[0]=0;
-        snprintf(status.message,sizeof(status.message),"设置热点已关闭");
-    }
-}
+#include "chameleon_provisioning.inc"
+
 const char *weather_name(int code) {
     if(code==0) return "晴";
     if(code==1) return "晴间多云";

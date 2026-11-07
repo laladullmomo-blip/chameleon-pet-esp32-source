@@ -7,7 +7,11 @@
 // Times in the public API are monotonic milliseconds, never calendar epochs.
 namespace ch {
 
-enum class Scene : uint8_t { Forest = 0, Clearing, Night, Meadow, MeadowNight };
+enum class Scene : uint8_t {
+    Forest = 0, Clearing, Night, Meadow, MeadowNight,
+    FlowerMeadow, FlowerNight, Mosswood, MosswoodNight, Canopy, CanopyNight
+};
+constexpr int kSceneCount = 11;
 enum class Item : uint8_t { Cricket = 0, Cockroach, Mealworm, Fly, Medicine, Soap, Ball, ItemCount };
 enum class Pose : uint8_t {
     Idle = 0, Happy, Eat, Sleep, Walk, Blink, Stretch, Wave, Dizzy, Angry,
@@ -85,11 +89,14 @@ struct Life {
     uint64_t start = 0;
     uint32_t duration = 0;
     float x = 0;
-    bool has_action = false, gripping = false;
+    bool has_action = false, gripping = false, facing_left = false;
     const char *note = "静静地观察森林";
 };
 
 bool is_branch(Scene scene);
+bool is_night_scene(Scene scene);
+int scene_baseline(Scene scene);
+float roaming_limit(GrowthStage stage, Scene scene);
 bool is_food(Item item);
 int item_price(Item item);
 const char *item_name(Item item);
@@ -174,6 +181,9 @@ public:
                    uint64_t last_interaction = 0, bool manual_busy = false);
     void life_interaction(uint64_t now);
     void reset_life(uint64_t now = 0);
+    // Runtime forest personality only: 0 original, 1 curious, 2 easygoing,
+    // 3 affectionate. It never changes the persisted pet State or care costs.
+    void set_life_style(uint8_t style);
 
 private:
     void sync_stats();
@@ -217,10 +227,11 @@ private:
     uint64_t next_action_ = 0, wake_grace_until_ = 0, nap_grace_until_ = 0;
     uint64_t nap_started_ = 0, tilt_stable_at_ = 0;
     uint32_t quiet_ms_ = 10000;
-    float walk_from_ = 0, walk_to_ = 0;
+    float walk_from_ = 0, walk_to_ = 0, walk_limit_ = 66.f;
     int last_choice_ = -1;
     bool gripping_ = false, tilt_stable_ = false, nap_tracked_ = false;
     bool friendly_approach_ = false;
+    uint8_t life_style_ = 0;
     bool last_sleeping_ = false;
     SleepReason last_sleep_reason_ = SleepReason::None;
     bool weather_seen_ = false;

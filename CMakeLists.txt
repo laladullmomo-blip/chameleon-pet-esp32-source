@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 set(IDF_TARGET esp32s3)
-set(PROJECT_VER "0.4.7")
+set(PROJECT_VER "0.5.3")
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(round_pet)
 include(cmake/chameleon_adapter.cmake)

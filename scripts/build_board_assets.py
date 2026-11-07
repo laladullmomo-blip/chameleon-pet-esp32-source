@@ -12,8 +12,7 @@ sampling at build time so partial redraws never resample a clipped scaled image.
 Shelter-source audits reuse the pinned PixelArtConverter inspection helpers.
 Use the same Python 3.12 interpreter as build_pet_frames.py with the existing
 .tools/pixel-art-deps; the system macOS Python 3.9 cannot load those extensions.
-On this workspace the ready interpreter is:
-python3
+Run with a Python 3.12 interpreter configured for this project.
 """
 from __future__ import annotations
 
@@ -520,7 +519,7 @@ def font_symbols() -> str:
     for path in sorted((ROOT / "preview").glob("*")):
         if path.suffix in (".mjs", ".html"):
             text += path.read_text(encoding="utf-8")
-    for path in sorted((ROOT / "main").glob("chameleon_*.cpp")):
+    for path in sorted([*(ROOT / "main").glob("chameleon_*.cpp"), *(ROOT / "main").glob("chameleon_*.inc")]):
         text += path.read_text(encoding="utf-8")
     return "".join(sorted({char for char in text if 0x4e00 <= ord(char) <= 0x9fff
                             or (ord(char) > 126 and unicodedata.category(char).startswith("P"))
